@@ -21,7 +21,7 @@ import threading
 import cv2
 import joblib
 import numpy as np
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory, send_file
 from scipy.stats import skew
 from skimage.feature import graycomatrix, graycoprops
 
@@ -214,6 +214,14 @@ def predict():
         })
     except Exception as e:
         return jsonify({'error': f'Gagal mengekstrak fitur atau inferensi: {str(e)}'}), 500
+
+# Endpoint Audio Notifikasi
+@app.route('/audio/notif-tidak-rapi.mp3')
+def serve_audio_alert():
+    audio_path = os.path.join(BASE_DIR, 'ElevenLabs_2026-11-30T16_04_28_Mona - Storyteller_pvc_s50_sim75_v4.mp3')
+    if os.path.exists(audio_path):
+        return send_file(audio_path, mimetype='audio/mpeg')
+    return jsonify({'error': 'File audio notifikasi tidak ditemukan'}), 404
 
 # Routing Single Page Application (React 19)
 @app.route('/', defaults={'path': ''})

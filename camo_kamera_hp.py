@@ -2,7 +2,7 @@
 ================================================================================
 KLASIFIKASI CITRA PENATAAN SEPATU MENGGUNAKAN CAMO STUDIO (KAMERA HP)
 METODE: WEIGHTED SOFT VOTING ENSEMBLE (24 FITUR HANDCRAFTED: WARNA, TEKSTUR, TEPI, BENTUK)
-FITUR: LIVE REAL-TIME PROBABILITY + TEMPORAL SMOOTHING + SNAPSHOT [SPACE]
+FITUR: LIVE REAL-TIME PROBABILITY + TEMPORAL SMOOTHING + NOTIFIKASI AUDIO ELEVENLABS
 ================================================================================
 Aplikasi ini membaca stream langsung dari kamera HP melalui Camo Studio (Virtual Camera)
 dengan sistem multithreading berkecepatan tinggi:
@@ -10,12 +10,19 @@ dengan sistem multithreading berkecepatan tinggi:
 2. Live Tracking Probabilitas: Terus menghitung persentase secara real-time.
 3. Temporal Smoothing (EMA): Menstabilkan fluktuasi noise sensor kamera agar
    angka akurasi tidak loncat-loncat saat objek diam.
-4. Snapshot Kunci [SPACE]: Menjepret, membekukan hasil, dan menyimpan foto.
+4. Notifikasi Audio Otomatis (ElevenLabs): Memutar suara notifikasi jika penataan
+   sepatu terdeteksi TIDAK RAPI selama rentang waktu tertentu (default: 5 detik).
+5. Durasi Pemicu Fleksibel: Rentang waktu dapat diatur secara live via tombol [+/-]
+   maupun parameter command-line (--durasi).
+6. Snapshot Kunci [SPACE]: Menjepret, membekukan hasil, dan menyimpan foto.
 
 Kontrol Keyboard:
 - [SPACE] : Kunci Hasil Jepretan (Freeze) / Buka Kembali Live Feed (Resume)
 - [TAB]   : Beralih ke nomor indeks kamera lain (Camo Studio / Webcam)
-- [S]     : Simpan foto jepretan saat ini ke folder 'tangkapan_kamera/'
+- [+] / [=] : Menambah rentang waktu deteksi tidak rapi (+1 detik)
+- [-] / [_] : Mengurangi rentang waktu deteksi tidak rapi (-1 detik, min 1 detik)
+- [M]     : Toggle Mute / Unmute audio alarm notifikasi
+- [T]     : Tes pemutaran suara notifikasi alarm langsung
 - [Q/ESC] : Keluar dari aplikasi
 ================================================================================
 """
@@ -24,12 +31,18 @@ import os
 import sys
 import time
 import threading
+import argparse
 import cv2
 import joblib
 import numpy as np
+import soundfile as sf
+import sounddevice as sd
 from datetime import datetime
 from scipy.stats import skew
 from skimage.feature import graycomatrix, graycoprops
+
+# Path default file audio notifikasi
+DEFAULT_AUDIO_FILENAME = 'ElevenLabs_2026-11-30T16_04_28_Mona - Storyteller_pvc_s50_sim75_v4.mp3'
 
 # ==============================================================================
 # 1. MEMUAT BUNDLE MODEL WEIGHTED SOFT VOTING
@@ -134,17 +147,106 @@ def find_available_cameras():
     return cams
 
 # ==============================================================================
-# 4. APLIKASI UTAMA LIVE TRACKING & SNAPSHOT
+# 4. ENGINE NOTIFIKASI AUDIO (ELEVENLABS VOICE ALERT)
 # ==============================================================================
-def run_camo_app(default_cam_idx=None):
+class AudioAlarmNotifier:
+    """
+    Pengelola pemutaran audio notifikasi berbasis background thread non-blocking.
+    Mendukung kontrol mute, status pemutaran, dan pencegahan overlap audio.
+    """
+    def __init__(self, audio_path=None):
+        if audio_path is None or not os.path.exists(audio_path):
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            candidate = os.path.join(base_dir, DEFAULT_AUDIO_FILENAME)
+            if os.path.exists(candidate):
+                audio_path = candidate
+            else:
+                audio_path = DEFAULT_AUDIO_FILENAME
+
+        self.audio_path = audio_path
+        self.data = None
+        self.fs = 44100
+        self.duration = 0.0
+        self.is_loaded = False
+        self.is_playing = False
+        self.is_muted = False
+        self._lock = threading.Lock()
+        self.load_audio()
+
+    def load_audio(self):
+        try:
+            if os.path.exists(self.audio_path):
+                self.data, self.fs = sf.read(self.audio_path)
+                self.duration = len(self.data) / float(self.fs)
+                self.is_loaded = True
+                print(f"[+] Audio Notifikasi Berhasil Dimuat: '{os.path.basename(self.audio_path)}' ({self.duration:.2f} detik)")
+            else:
+                print(f"[!] Warning: File audio notifikasi tidak ditemukan di '{self.audio_path}'")
+        except Exception as e:
+            print(f"[!] Gagal memuat file audio: {e}")
+
+    def play_async(self):
+        """Memutar audio notifikasi secara asynchronous di thread terpisah."""
+        if self.is_muted or not self.is_loaded:
+            return False
+        with self._lock:
+            if self.is_playing:
+                return False
+            self.is_playing = True
+
+        def _worker():
+            try:
+                sd.play(self.data, self.fs)
+                sd.wait()
+            except Exception as e:
+                print(f"[!] Error saat pemutaran audio: {e}")
+            finally:
+                with self._lock:
+                    self.is_playing = False
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        return True
+
+    def stop(self):
+        """Menghentikan pemutaran audio segera."""
+        try:
+            sd.stop()
+        except Exception:
+            pass
+        with self._lock:
+            self.is_playing = False
+
+    def toggle_mute(self):
+        self.is_muted = not self.is_muted
+        if self.is_muted:
+            self.stop()
+        return self.is_muted
+
+
+# ==============================================================================
+# 5. APLIKASI UTAMA LIVE TRACKING, AUDIO ALARM & SNAPSHOT
+# ==============================================================================
+def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=None):
     os.makedirs('tangkapan_kamera', exist_ok=True)
     bundle = load_extratrees_bundle()
     
     model = bundle['model']
     scaler = bundle['scaler']
-    kmeans_bovw = bundle.get('kmeans_bovw', None)
     fitur_cols = bundle['fitur_cols']
-    optimal_th = bundle.get('optimal_threshold', 0.57)
+    optimal_th = float(bundle.get('optimal_threshold', 0.44))
+    
+    # Inisialisasi engine notifikasi audio ElevenLabs
+    audio_notifier = AudioAlarmNotifier(audio_path)
+    alarm_duration_sec = max(1.0, float(initial_alarm_duration))
+    min_duration = 1.0
+    max_duration = 60.0
+    
+    # State tracking durasi tidak rapi
+    tidak_rapi_start_time = None
+    alarm_triggered = False
+    last_alarm_time = 0.0
+    repeat_cooldown = 2.5 # Jeda (detik) sebelum memutar ulang suara jika masih tetap tidak rapi
     
     print("\n[+] Mendeteksi kamera pada sistem...")
     available_cams = find_available_cameras()
@@ -178,7 +280,7 @@ def run_camo_app(default_cam_idx=None):
             print("[!] Gagal membuka kamera. Periksa koneksi Camo Studio.")
             return
 
-    win_name = "Klasifikasi Penataan Sepatu - Camo Studio (Live + Snapshot)"
+    win_name = "Klasifikasi Penataan Sepatu - Camo Studio (Live + Audio Alarm)"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win_name, 1080, 720)
     
@@ -234,15 +336,18 @@ def run_camo_app(default_cam_idx=None):
     frozen_detail = ""
     frozen_color = (0, 200, 0)
     
-    print("\n" + "=" * 75)
-    print(" SISTEM KLASIFIKASI LIVE AKTIF:")
-    print("   - Persentase ditampilkan secara LIVE REAL-TIME di layar kamera.")
-    print("   - Dilengkapi Temporal Stabilizer agar angka stabil saat objek diam.")
-    print("   - Tekan [SPACE] : KUNCI JEPPRETAN (Freeze) & SIMPAN FOTO")
-    print("   - Tekan [SPACE] lagi : Buka kembali Live Streaming")
-    print("   - Tekan [TAB]   : Beralih ke kamera lain")
-    print("   - Tekan [Q/ESC] : Keluar")
-    print("=" * 75 + "\n")
+    print("\n" + "=" * 78)
+    print(" 👟 SISTEM DETEKSI PENATAAN SEPATU LIVE AKTIF:")
+    print("   - Persentase & Klasifikasi dihitung secara LIVE REAL-TIME.")
+    print(f"   - Notifikasi Audio Otomatis : AKTIF (Ambang: {alarm_duration_sec:.1f} detik tidak rapi)")
+    print("   - Tombol [+] / [=] : Tambah rentang waktu pemicu alarm (+1 detik)")
+    print("   - Tombol [-] / [_] : Kurangi rentang waktu pemicu alarm (-1 detik)")
+    print("   - Tombol [M]       : Mute / Unmute notifikasi suara alarm")
+    print("   - Tombol [T]       : Tes putar suara notifikasi sekarang")
+    print("   - Tombol [SPACE]   : Kunci Jepretan (Freeze) & Simpan Foto")
+    print("   - Tombol [TAB]     : Beralih ke kamera lain")
+    print("   - Tombol [Q / ESC] : Keluar")
+    print("=" * 78 + "\n")
     
     while True:
         ret, frame = cap.read()
@@ -256,6 +361,47 @@ def run_camo_app(default_cam_idx=None):
             curr_raw_prob = live_raw_prob_rapi
             curr_latency = live_latency
 
+        # Evaluasi Status Klasifikasi
+        curr_is_rapi = curr_smooth_prob >= optimal_th
+        now = time.time()
+        
+        # ----------------------------------------------------------------------
+        # LOGIKA PERHITUNGAN DURASI TIDAK RAPI & PEMICU SUARA ALARM
+        # ----------------------------------------------------------------------
+        if not is_frozen:
+            if not curr_is_rapi:
+                # Kondisi: PENATAAN TIDAK RAPI (BERANTAKAN)
+                if tidak_rapi_start_time is None:
+                    tidak_rapi_start_time = now
+                
+                elapsed_tidak_rapi = now - tidak_rapi_start_time
+                
+                if elapsed_tidak_rapi >= alarm_duration_sec:
+                    if not alarm_triggered:
+                        alarm_triggered = True
+                        last_alarm_time = now
+                        played = audio_notifier.play_async()
+                        if played:
+                            print(f"\n[🚨 ALARM AUDIO] Sepatu terdeteksi TIDAK RAPI selama {elapsed_tidak_rapi:.1f}s (>= {alarm_duration_sec:.1f}s)!")
+                            print(f"    Memutar suara notifikasi: '{os.path.basename(audio_notifier.audio_path)}'")
+                    else:
+                        # Jika kondisi berantakan terus berlanjut dan audio sebelumnya telah selesai + cooldown
+                        if (not audio_notifier.is_playing) and (now - last_alarm_time >= (audio_notifier.duration + repeat_cooldown)):
+                            last_alarm_time = now
+                            audio_notifier.play_async()
+                            print(f"[🚨 REMINDER] Sepatu masih TIDAK RAPI ({elapsed_tidak_rapi:.1f}s). Mengulang notifikasi...")
+            else:
+                # Kondisi: PENATAAN KEMBALI RAPI
+                if tidak_rapi_start_time is not None:
+                    if alarm_triggered:
+                        print(f"\n[✅ NORMAL] Penataan sepatu kembali RAPI! Alarm notifikasi direset.")
+                        audio_notifier.stop()
+                    tidak_rapi_start_time = None
+                    alarm_triggered = False
+
+        # ----------------------------------------------------------------------
+        # EVENT KEYBOARD CONTROLS
+        # ----------------------------------------------------------------------
         key = cv2.waitKey(1) & 0xFF
         if key in [ord('q'), ord('Q'), 27]: # Q or ESC
             break
@@ -270,7 +416,6 @@ def run_camo_app(default_cam_idx=None):
         elif key == 32: # SPACE -> Toggle Freeze / Snapshot
             is_frozen = not is_frozen
             if is_frozen:
-                # KUNCI JEPPRETAN
                 frozen_frame = frame.copy()
                 snap_is_rapi = curr_smooth_prob >= optimal_th
                 snap_conf = (curr_smooth_prob if snap_is_rapi else (1.0 - curr_smooth_prob)) * 100
@@ -280,14 +425,25 @@ def run_camo_app(default_cam_idx=None):
                 frozen_header = f"📸 [HASIL DIKUNCI] {snap_label} ({snap_conf:.1f}%)"
                 frozen_detail = f"Prob Rapi: {curr_smooth_prob:.1%} | Prob Berantakan: {(1-curr_smooth_prob):.1%} | Th: {optimal_th:.2f}"
                 
-                # Simpan otomatis ke tangkapan_kamera/
                 fname = f"tangkapan_kamera/jepret_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
                 cv2.imwrite(fname, frozen_frame)
                 print(f"[+] {frozen_header}")
                 print(f"    Tersimpan ke: {fname}")
-                print("    (Tekan [SPACE] lagi untuk melanjutkan live scanning)")
             else:
                 print("[+] Mode Live Streaming dilanjutkan...")
+        elif key in [ord('+'), ord('='), 171, 107]: # Tambah durasi (+1 detik)
+            alarm_duration_sec = min(max_duration, alarm_duration_sec + 1.0)
+            print(f"[+] Durasi Pemicu Alarm Ditambah: {alarm_duration_sec:.1f} detik")
+        elif key in [ord('-'), ord('_'), 173, 109]: # Kurangi durasi (-1 detik)
+            alarm_duration_sec = max(min_duration, alarm_duration_sec - 1.0)
+            print(f"[-] Durasi Pemicu Alarm Dikurangi: {alarm_duration_sec:.1f} detik")
+        elif key in [ord('m'), ord('M')]: # Toggle Mute
+            is_muted = audio_notifier.toggle_mute()
+            status_txt = "DIMATIKAN (MUTE)" if is_muted else "DIAKTIFKAN (UNMUTE)"
+            print(f"[🔔] Status Notifikasi Suara: {status_txt}")
+        elif key in [ord('t'), ord('T')]: # Tes Pemutaran Suara
+            print(f"[🔊] Menguji coba pemutaran audio notifikasi: '{os.path.basename(audio_notifier.audio_path)}'...")
+            audio_notifier.play_async()
 
         # ----------------------------------------------------------------------
         # RENDERING HUD PADA DISPLAY
@@ -295,16 +451,18 @@ def run_camo_app(default_cam_idx=None):
         display_frame = frozen_frame.copy() if is_frozen else frame.copy()
         h, w, _ = display_frame.shape
         
-        # Banner Transparan Atas (HUD)
+        # Banner Transparan Atas (HUD) - Tinggi 125 piksel
+        hud_h = 125
         overlay = display_frame.copy()
-        cv2.rectangle(overlay, (0, 0), (w, 95), (15, 15, 15), -1)
-        cv2.addWeighted(overlay, 0.80, display_frame, 0.20, 0, display_frame)
+        cv2.rectangle(overlay, (0, 0), (w, hud_h), (14, 14, 18), -1)
+        cv2.addWeighted(overlay, 0.85, display_frame, 0.15, 0, display_frame)
         
         if is_frozen:
             # Tampilan Saat Terkunci (Snapshot Mode)
             cv2.putText(display_frame, frozen_header, (20, 42), cv2.FONT_HERSHEY_DUPLEX, 1.05, frozen_color, 2)
-            cv2.putText(display_frame, frozen_detail, (22, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (230, 230, 230), 1)
-            cv2.putText(display_frame, "[FOTO DIKUNCI & TERSIMPAN] - TEKAN [SPACE] UNTUK KEMBALI LIVE", (w - 630, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (100, 255, 255), 1)
+            cv2.putText(display_frame, frozen_detail, (22, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (230, 230, 230), 1)
+            cv2.putText(display_frame, f"[FOTO DIKUNCI & TERSIMPAN] - TEKAN [SPACE] UNTUK KEMBALI LIVE", (w - 630, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (100, 255, 255), 1)
+            cv2.putText(display_frame, f"ALARM AUDIO: DIJEDA SEMENTARA | Rentang Target: {alarm_duration_sec:.1f}s", (22, 106), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (180, 180, 180), 1)
         else:
             # Tampilan Saat Live Scanning
             live_is_rapi = curr_smooth_prob >= optimal_th
@@ -313,39 +471,89 @@ def run_camo_app(default_cam_idx=None):
             live_label = "PENATAAN RAPI" if live_is_rapi else "PENATAAN BERANTAKAN"
             
             header_text = f"LIVE: {live_label} ({live_conf:.1f}%)"
-            sub_text = f"Peluang Rapi: {curr_smooth_prob:.1%} | Peluang Berantakan: {(1-curr_smooth_prob):.1%} | Latensi: {curr_latency:.2f}s"
+            sub_text = f"Peluang Rapi: {curr_smooth_prob:.1%} | Peluang Berantakan: {(1-curr_smooth_prob):.1%} | Ambang: {optimal_th:.2f} | Latensi: {curr_latency:.2f}s"
             
-            cv2.circle(display_frame, (35, 40), 10, live_color, -1) # Titik deteksi
-            cv2.putText(display_frame, header_text, (55, 48), cv2.FONT_HERSHEY_DUPLEX, 1.0, live_color, 2)
-            cv2.putText(display_frame, sub_text, (25, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 230, 230), 1)
+            # Baris 1: Status Utama & Titik Deteksi
+            cv2.circle(display_frame, (35, 38), 10, live_color, -1)
+            cv2.putText(display_frame, header_text, (55, 45), cv2.FONT_HERSHEY_DUPLEX, 0.95, live_color, 2)
+            
+            # Baris 2: Detail Probabilitas
+            cv2.putText(display_frame, sub_text, (25, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (230, 230, 230), 1)
+            
+            # Baris 3: Widget Status Alarm Audio & Countdown Timer
+            if audio_notifier.is_muted:
+                alarm_hud_text = f"[ALARM MUTE] Suara dinonaktifkan. Tekan [M] untuk mengaktifkan | Target: {alarm_duration_sec:.1f}s"
+                cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (160, 160, 160), 1)
+            elif live_is_rapi:
+                alarm_hud_text = f"[ALARM SIAGA] Pemicu: {alarm_duration_sec:.1f}s tidak rapi | Status: RAPI (Aman)"
+                cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 220, 180), 1)
+            else:
+                # Keadaan TIDAK RAPI: Hitung sisa waktu dan visualisasikan progress bar
+                elapsed = (now - tidak_rapi_start_time) if tidak_rapi_start_time else 0.0
+                if elapsed < alarm_duration_sec:
+                    sisa = max(0.0, alarm_duration_sec - elapsed)
+                    alarm_hud_text = f"[PERINGATAN] Tidak Rapi: {elapsed:.1f}s / {alarm_duration_sec:.1f}s -> Audio aktif dalam {sisa:.1f}s!"
+                    cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 190, 255), 1)
+                    
+                    # Mini Progress Bar Countdown
+                    pbar_w, pbar_h = 240, 10
+                    pbar_x, pbar_y = w - pbar_w - 25, 98
+                    cv2.rectangle(display_frame, (pbar_x, pbar_y), (pbar_x + pbar_w, pbar_y + pbar_h), (40, 40, 45), -1)
+                    ratio = min(1.0, elapsed / alarm_duration_sec)
+                    fill_w = int(pbar_w * ratio)
+                    # Transisi warna: Kuning -> Oranye/Merah
+                    bar_b = int(255 * (1.0 - ratio))
+                    bar_g = int(180 * (1.0 - ratio * 0.7))
+                    cv2.rectangle(display_frame, (pbar_x, pbar_y), (pbar_x + fill_w, pbar_y + pbar_h), (0, bar_g, 255), -1)
+                    cv2.rectangle(display_frame, (pbar_x, pbar_y), (pbar_x + pbar_w, pbar_y + pbar_h), (100, 100, 100), 1)
+                else:
+                    # Ambang Waktu Tercapai: ALARM AKTIF & BERSUARA
+                    blink = (int(now * 3) % 2) == 0
+                    alert_color = (0, 0, 255) if blink else (0, 140, 255)
+                    audio_state_txt = "MEMUTAR SUARA NOTIFIKASI..." if audio_notifier.is_playing else "MENUNGGU PEMBERSIHAN..."
+                    alarm_hud_text = f"[ALARM AKTIF!] Sepatu Tidak Rapi >= {alarm_duration_sec:.1f}s | {audio_state_txt}"
+                    cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_DUPLEX, 0.52, alert_color, 2)
             
             # Bar Visual Live Probabilitas di Kanan Atas
             bar_w, bar_h = 240, 18
-            bar_x, bar_y = w - bar_w - 25, 30
+            bar_x, bar_y = w - bar_w - 25, 28
             cv2.rectangle(display_frame, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (60, 60, 60), 1)
             fill_w = int(bar_w * curr_smooth_prob)
             cv2.rectangle(display_frame, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), live_color, -1)
-            # Garis Ambang Batas (Threshold 0.48)
+            # Garis Ambang Batas (Threshold)
             th_x = int(bar_x + bar_w * optimal_th)
             cv2.line(display_frame, (th_x, bar_y - 4), (th_x, bar_y + bar_h + 4), (255, 255, 255), 2)
-            cv2.putText(display_frame, f"Rapi: {curr_smooth_prob*100:.0f}%", (bar_x, bar_y + 35), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 200, 200), 1)
-            cv2.putText(display_frame, f"Th: {optimal_th:.2f}", (th_x - 18, bar_y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
+            cv2.putText(display_frame, f"Rapi: {curr_smooth_prob*100:.0f}%", (bar_x, bar_y + 35), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (200, 200, 200), 1)
+            cv2.putText(display_frame, f"Th: {optimal_th:.2f}", (th_x - 18, bar_y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1)
 
         # Banner Bawah (Footer Kontrol)
-        cv2.rectangle(display_frame, (0, h - 35), (w, h), (15, 15, 15), -1)
-        mode_str = "STATUS: TERKUNCI (FROZEN)" if is_frozen else "STATUS: LIVE SCANNING"
-        footer_txt = f"{mode_str} | [SPACE] Jepret/Kunci | [TAB] Ganti Cam | [Q] Keluar"
-        cv2.putText(display_frame, footer_txt, (15, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (210, 210, 210), 1)
+        cv2.rectangle(display_frame, (0, h - 35), (w, h), (14, 14, 18), -1)
+        mode_str = "STATUS: TERKUNCI" if is_frozen else "STATUS: LIVE"
+        footer_txt = f"{mode_str} | [SPACE] Jepret | [TAB] Cam | [+/-] Ubah Durasi Alarm ({alarm_duration_sec:.0f}s) | [M] Mute | [T] Tes Suara | [Q] Keluar"
+        cv2.putText(display_frame, footer_txt, (15, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (215, 215, 215), 1)
         
         cv2.imshow(win_name, display_frame)
         
     is_running = False
+    audio_notifier.stop()
     cap.release()
     cv2.destroyAllWindows()
     print("[+] Aplikasi Camo Studio ditutup.")
 
+# ==============================================================================
+# 6. ENTRY POINT DENGAN PARSER PARAMETER COMMAND-LINE
+# ==============================================================================
 if __name__ == '__main__':
-    arg_idx = None
-    if len(sys.argv) > 1 and sys.argv[1].isdigit():
-        arg_idx = int(sys.argv[1])
-    run_camo_app(arg_idx)
+    parser = argparse.ArgumentParser(description="ShoeSense AI - Klasifikasi Penataan Sepatu Camo Studio dengan Alarm Audio")
+    parser.add_argument('kamera', nargs='?', default=None, type=int, help="Index kamera (opsional)")
+    parser.add_argument('durasi', nargs='?', default=None, type=float, help="Durasi deteksi tidak rapi dalam detik (opsional, default: 5.0)")
+    parser.add_argument('-c', '--cam-idx', type=int, default=None, help="Index nomor kamera (misal 0, 1, 2)")
+    parser.add_argument('-d', '--durasi-alarm', type=float, default=5.0, help="Rentang waktu deteksi tidak rapi sebelum alarm berbunyi (default: 5.0 detik)")
+    parser.add_argument('-a', '--audio', type=str, default=None, help="Path ke file audio notifikasi mp3 kustom")
+    
+    args, unknown = parser.parse_known_args()
+    
+    cam_index = args.cam_idx if args.cam_idx is not None else args.kamera
+    durasi_alarm = args.durasi if args.durasi is not None else args.durasi_alarm
+    
+    run_camo_app(default_cam_idx=cam_index, initial_alarm_duration=durasi_alarm, audio_path=args.audio)
