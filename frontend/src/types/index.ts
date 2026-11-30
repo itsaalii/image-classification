@@ -35,7 +35,7 @@ export interface HistoryItem {
   id: string;
   timestamp: string;
   fileName: string;
-  mode: 'image' | 'text';
+  mode: 'image' | 'camera' | 'text';
   imageUrl?: string;
   result: PredictionResponse;
 }

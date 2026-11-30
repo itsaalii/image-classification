@@ -1,10 +1,12 @@
 import { useState, useEffect } from 'react';
 import { Header } from './components/Header';
 import { UploadZone } from './components/UploadZone';
+import { CameraZone } from './components/CameraZone';
 import { ResultCard } from './components/ResultCard';
 import { HistoryStrip } from './components/HistoryStrip';
 import type { PredictionResponse, HistoryItem, ModelInfo } from './types';
 import { classifyImage, fetchModelInfo } from './services/api';
+import { playAlertAudio } from './services/sound';
 import { CheckCircle2, AlertCircle, Info } from 'lucide-react';
 
 interface Toast {
@@ -14,10 +16,11 @@ interface Toast {
 }
 
 export function App() {
-  const [currentMode, setCurrentMode] = useState<'image' | 'text'>('image');
+  const [currentMode, setCurrentMode] = useState<'image' | 'camera'>('image');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [currentResult, setCurrentResult] = useState<PredictionResponse | null>(null);
+  const [currentImageUrl, setCurrentImageUrl] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
   const [modelInfo, setModelInfo] = useState<ModelInfo | null>(null);
@@ -56,6 +59,7 @@ export function App() {
     showToast(`Foto '${file.name}' siap diklasifikasikan.`, 'info');
   };
 
+  // Klasifikasi dari file foto (Upload Mode)
   const handleTriggerClassifyImage = async () => {
     if (!selectedFile) return;
     setIsLoading(true);
@@ -65,18 +69,26 @@ export function App() {
       setCurrentResult(res);
 
       const objectUrl = URL.createObjectURL(selectedFile);
+      const imgUrl = res.image_b64 ? `data:image/jpeg;base64,${res.image_b64}` : objectUrl;
+      setCurrentImageUrl(imgUrl);
+
       const newHistoryItem: HistoryItem = {
         id: `${Date.now()}-${Math.random()}`,
         timestamp: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
         fileName: selectedFile.name,
         mode: 'image',
-        imageUrl: res.image_b64 ? `data:image/jpeg;base64,${res.image_b64}` : objectUrl,
+        imageUrl: imgUrl,
         result: res,
       };
 
       setHistory((prev) => [newHistoryItem, ...prev.slice(0, 9)]);
       setActiveHistoryId(newHistoryItem.id);
       showToast('Klasifikasi citra sepatu berhasil diselesaikan!', 'success');
+
+      // Putar notifikasi suara jika penataan terdeteksi tidak rapi (berantakan)
+      if (!res.is_rapi) {
+        playAlertAudio();
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal menghubungi server klasifikasi';
       showToast(msg, 'error');
@@ -85,61 +97,38 @@ export function App() {
     }
   };
 
-  const handleTextSubmit = (rawText: string) => {
-    if (!rawText.trim()) return;
+  // Klasifikasi dari frame Live Kamera
+  const handleCameraFrameCapture = async (file: File) => {
     setIsLoading(true);
-
-    // Heuristik analisis teks penataan sepatu
-    setTimeout(() => {
-      const text = rawText.toLowerCase();
-      let scoreRapi = 1.0;
-      let scoreBerantakan = 1.0;
-
-      const rapiKeywords = ['rapi', 'sejajar', 'lurus', 'teratur', 'pasangan', 'rak', 'bersih', 'simetris', 'tertib', 'kotak', 'tegak'];
-      const berantakanKeywords = ['berantakan', 'acak', 'miring', 'tercecer', 'terbalik', 'terpisah', 'kusut', 'tumpuk', 'kacau', 'berserakan', 'rusak'];
-
-      rapiKeywords.forEach((kw) => {
-        if (text.includes(kw)) scoreRapi += 3.2;
-      });
-      berantakanKeywords.forEach((kw) => {
-        if (text.includes(kw)) scoreBerantakan += 3.2;
-      });
-
-      const total = scoreRapi + scoreBerantakan;
-      const pRapi = Number((scoreRapi / total).toFixed(3));
-      const pBerantakan = Number((1.0 - pRapi).toFixed(3));
-      const isRapi = pRapi >= 0.50;
-      const conf = (isRapi ? pRapi : pBerantakan) * 100;
-
-      const res: PredictionResponse = {
-        is_rapi: isRapi,
-        prediksi: isRapi ? 'rapi' : 'berantakan',
-        confidence: conf,
-        prob_rapi: pRapi,
-        prob_berantakan: pBerantakan,
-        threshold: 0.50,
-        features: {},
-        inference_time_ms: 45,
-        summary: isRapi
-          ? 'Deskripsi memuat kata kunci keteraturan susunan sepatu (sejajar, berpasangan, tertib di rak).'
-          : 'Deskripsi didominasi indikator ketidakteraturan susunan sepatu (berserakan, sudut miring, acak).',
-      };
-
+    try {
+      const res = await classifyImage(file);
       setCurrentResult(res);
+
+      const objectUrl = URL.createObjectURL(file);
+      const imgUrl = res.image_b64 ? `data:image/jpeg;base64,${res.image_b64}` : objectUrl;
+      setCurrentImageUrl(imgUrl);
 
       const newHistoryItem: HistoryItem = {
         id: `${Date.now()}-${Math.random()}`,
         timestamp: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
-        fileName: rawText.slice(0, 32) + (rawText.length > 32 ? '...' : ''),
-        mode: 'text',
+        fileName: `Live Kamera (${new Date().toLocaleTimeString('id-ID')})`,
+        mode: 'camera',
+        imageUrl: imgUrl,
         result: res,
       };
 
       setHistory((prev) => [newHistoryItem, ...prev.slice(0, 9)]);
       setActiveHistoryId(newHistoryItem.id);
+      showToast(
+        res.is_rapi ? 'Penataan sepatu terdeteksi RAPI!' : 'Penataan sepatu terdeteksi BERANTAKAN!',
+        res.is_rapi ? 'success' : 'error'
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal menghubungi server klasifikasi';
+      showToast(msg, 'error');
+    } finally {
       setIsLoading(false);
-      showToast('Analisis deskripsi teks selesai!', 'success');
-    }, 400);
+    }
   };
 
   const handleClearInput = () => {
@@ -149,6 +138,7 @@ export function App() {
   const handleResetAll = () => {
     setSelectedFile(null);
     setCurrentResult(null);
+    setCurrentImageUrl(null);
     setActiveHistoryId(null);
     showToast('Tampilan input dan hasil telah direset.', 'info');
   };
@@ -156,6 +146,7 @@ export function App() {
   const handleSelectHistoryItem = (item: HistoryItem) => {
     setActiveHistoryId(item.id);
     setCurrentResult(item.result);
+    setCurrentImageUrl(item.imageUrl || (item.result.image_b64 ? `data:image/jpeg;base64,${item.result.image_b64}` : null));
   };
 
   const handleClearHistory = () => {
@@ -191,26 +182,33 @@ export function App() {
         ))}
       </div>
 
-      {/* 1. Header (Persis Halaman Lama) */}
+      {/* 1. Header (Mode Switcher: Foto vs Live Kamera) */}
       <Header
         currentMode={currentMode}
         onSwitchMode={setCurrentMode}
-        accuracy={modelInfo?.akurasi ?? 0.93}
+        accuracy={modelInfo?.akurasi ?? 0.9783}
       />
 
       {/* 2 & 3. Main Workspace: 2 Column Grid */}
       <main className="grid grid-cols-1 lg:grid-cols-12 gap-5 flex-1 items-stretch">
         {/* Panel Kiri: Area Input (Col 6) */}
         <div className="lg:col-span-6 flex flex-col">
-          <UploadZone
-            currentMode={currentMode}
-            onFileSelected={handleFileSelected}
-            onTextSubmit={handleTextSubmit}
-            isLoading={isLoading}
-            selectedFile={selectedFile}
-            onClear={handleClearInput}
-            onTriggerClassify={handleTriggerClassifyImage}
-          />
+          {currentMode === 'image' ? (
+            <UploadZone
+              onFileSelected={handleFileSelected}
+              isLoading={isLoading}
+              selectedFile={selectedFile}
+              onClear={handleClearInput}
+              onTriggerClassify={handleTriggerClassifyImage}
+            />
+          ) : (
+            <CameraZone
+              onCaptureFrame={handleCameraFrameCapture}
+              isLoading={isLoading}
+              showToast={showToast}
+              latestResult={currentResult}
+            />
+          )}
         </div>
 
         {/* Panel Kanan: Hasil Klasifikasi (Col 6) */}
@@ -219,6 +217,7 @@ export function App() {
             result={currentResult}
             isLoading={isLoading}
             onReset={handleResetAll}
+            imageUrl={currentImageUrl}
           />
         </div>
       </main>

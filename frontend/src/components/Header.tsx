@@ -1,9 +1,9 @@
 import React from 'react';
-import { Image, FileText } from 'lucide-react';
+import { Image, Camera } from 'lucide-react';
 
 interface HeaderProps {
-  currentMode: 'image' | 'text';
-  onSwitchMode: (mode: 'image' | 'text') => void;
+  currentMode: 'image' | 'camera';
+  onSwitchMode: (mode: 'image' | 'camera') => void;
   accuracy: number;
 }
 
@@ -50,15 +50,15 @@ export const Header: React.FC<HeaderProps> = ({ currentMode, onSwitchMode, accur
         </button>
         <button
           type="button"
-          onClick={() => onSwitchMode('text')}
+          onClick={() => onSwitchMode('camera')}
           className={`flex-1 md:flex-none inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm transition-all duration-200 ${
-            currentMode === 'text'
+            currentMode === 'camera'
               ? 'bg-gradient-to-r from-emerald-600 to-teal-500 text-white font-semibold shadow-sm shadow-emerald-600/20'
               : 'text-emerald-900/75 hover:text-emerald-950 hover:bg-white/60 font-medium'
           }`}
         >
-          <FileText className="w-4 h-4" />
-          <span>Deskripsi Kondisi</span>
+          <Camera className="w-4 h-4" />
+          <span>Live Kamera</span>
         </button>
       </nav>
     </header>

@@ -223,6 +223,17 @@ def serve_audio_alert():
         return send_file(audio_path, mimetype='audio/mpeg')
     return jsonify({'error': 'File audio notifikasi tidak ditemukan'}), 404
 
+# Endpoint untuk membuka aplikasi Camo Studio Desktop
+@app.route('/api/launch-camo', methods=['POST'])
+def launch_camo():
+    try:
+        import subprocess
+        camo_script = os.path.join(BASE_DIR, 'camo_kamera_hp.py')
+        subprocess.Popen([sys.executable, camo_script])
+        return jsonify({'success': True, 'message': 'Jendela Camo Studio berhasil dibuka'})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
 # Routing Single Page Application (React 19)
 @app.route('/', defaults={'path': ''})
 @app.route('/<path:path>')

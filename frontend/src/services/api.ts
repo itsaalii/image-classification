@@ -49,3 +49,13 @@ export async function fetchModelInfo(): Promise<ModelInfo> {
 
   return res.json();
 }
+
+export async function launchCamoApp(): Promise<{ success: boolean; message?: string }> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/api/launch-camo`, { method: 'POST' });
+  } catch {
+    res = await fetch(`http://127.0.0.1:5000/api/launch-camo`, { method: 'POST' });
+  }
+  return res.json();
+}

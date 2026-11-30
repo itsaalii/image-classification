@@ -1,14 +1,15 @@
 import React, { useState } from 'react';
 import type { PredictionResponse } from '../types';
-import { Copy, RotateCcw, BrainCircuit, Zap, Layers, Info, Check, CheckCircle2, AlertTriangle } from 'lucide-react';
+import { Copy, RotateCcw, BrainCircuit, Zap, Layers, Info, Check, CheckCircle2, AlertTriangle, Camera } from 'lucide-react';
 
 interface ResultCardProps {
   result: PredictionResponse | null;
   isLoading: boolean;
   onReset: () => void;
+  imageUrl?: string | null;
 }
 
-export const ResultCard: React.FC<ResultCardProps> = ({ result, isLoading, onReset }) => {
+export const ResultCard: React.FC<ResultCardProps> = ({ result, isLoading, onReset, imageUrl }) => {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -35,6 +36,7 @@ Ringkasan: ${result.summary || (isRapi ? 'Susunan sepatu rapi berpasangan sejaja
   const isRapi = result?.is_rapi ?? true;
   const pRapi = (result?.prob_rapi ? result.prob_rapi * 100 : 0);
   const pBerantakan = (result?.prob_berantakan ? result.prob_berantakan * 100 : 0);
+  const displayImage = imageUrl || (result?.image_b64 ? (result.image_b64.startsWith('data:') ? result.image_b64 : `data:image/jpeg;base64,${result.image_b64}`) : null);
 
   return (
     <section className="bg-white/80 backdrop-blur-xl border border-emerald-200/70 rounded-2xl shadow-emerald-soft p-5 sm:p-6 flex flex-col justify-between h-full min-h-[460px]">
@@ -106,6 +108,21 @@ Ringkasan: ${result.summary || (isRapi ? 'Susunan sepatu rapi berpasangan sejaja
         {/* STATE 3: HASIL PREDIKSI */}
         {result && !isLoading && (
           <div className="flex flex-col gap-4">
+            {/* Foto Hasil Jepretan / Upload yang Dianalisis */}
+            {displayImage && (
+              <div className="relative w-full h-44 sm:h-56 rounded-2xl overflow-hidden bg-slate-950/5 border border-emerald-200/90 shadow-sm flex items-center justify-center group">
+                <img
+                  src={displayImage}
+                  alt="Foto Hasil Analisis Sepatu"
+                  className="w-full h-full object-cover sm:object-contain transition-transform duration-300 group-hover:scale-102"
+                />
+                <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-black/65 backdrop-blur-md text-[11px] font-semibold text-white border border-white/10 flex items-center gap-1.5 shadow-sm">
+                  <Camera className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Foto yang Dianalisis AI</span>
+                </div>
+              </div>
+            )}
+
             {/* Kartu Prediksi Utama */}
             <div
               className={`rounded-2xl border p-4 sm:p-5 shadow-sm transition-all duration-300 ${

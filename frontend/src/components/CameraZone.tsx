@@ -1,0 +1,660 @@
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import {
+  Camera,
+  VideoOff,
+  RefreshCw,
+  Play,
+  Square,
+  Volume2,
+  VolumeX,
+  Sliders,
+  ExternalLink,
+  Cpu,
+  AlertTriangle,
+  CheckCircle2,
+  Music,
+} from 'lucide-react';
+import { launchCamoApp } from '../services/api';
+import {
+  playAlertAudio,
+  stopAlertAudio,
+  setAlertAudioMuted,
+  isAlertAudioPlaying,
+} from '../services/sound';
+import type { PredictionResponse } from '../types';
+
+interface CameraZoneProps {
+  onCaptureFrame: (file: File) => Promise<void>;
+  isLoading: boolean;
+  onAutoScanResult?: (isRapi: boolean) => void;
+  showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
+  latestResult?: PredictionResponse | null;
+}
+
+export const CameraZone: React.FC<CameraZoneProps> = ({
+  onCaptureFrame,
+  isLoading,
+  showToast,
+  latestResult,
+}) => {
+  const [isCameraActive, setIsCameraActive] = useState<boolean>(false);
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [isAutoScan, setIsAutoScan] = useState<boolean>(false);
+  const [alarmDuration, setAlarmDuration] = useState<number>(5.0); // Default 5 detik
+  const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [tidakRapiDuration, setTidakRapiDuration] = useState<number>(0);
+  const [isAlarmPlaying, setIsAlarmPlaying] = useState<boolean>(false);
+  const [lastScanStatus, setLastScanStatus] = useState<'rapi' | 'berantakan' | null>(null);
+
+  // Nilai Probabilitas Deteksi Live
+  const [probRapi, setProbRapi] = useState<number>(0.5);
+  const [probBerantakan, setProbBerantakan] = useState<number>(0.5);
+  const [threshold, setThreshold] = useState<number>(0.44);
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const autoScanTimerRef = useRef<number | null>(null);
+  const unorganizedStartRef = useRef<number | null>(null);
+
+  // Sinkronisasi status & bar probabilitas saat ada hasil baru dari Jepret (Snapshot)
+  useEffect(() => {
+    if (latestResult) {
+      setProbRapi(latestResult.prob_rapi);
+      setProbBerantakan(latestResult.prob_berantakan);
+      if (latestResult.threshold) {
+        setThreshold(latestResult.threshold);
+      }
+      setLastScanStatus(latestResult.is_rapi ? 'rapi' : 'berantakan');
+    }
+  }, [latestResult]);
+
+  // Deteksi daftar kamera yang tersedia di perangkat
+  const fetchDevices = useCallback(async () => {
+    try {
+      const allDevices = await navigator.mediaDevices.enumerateDevices();
+      const videoDevices = allDevices.filter((d) => d.kind === 'videoinput');
+      setDevices(videoDevices);
+      if (videoDevices.length > 0 && !selectedDeviceId) {
+        const camoDev = videoDevices.find((d) => d.label.toLowerCase().includes('camo'));
+        setSelectedDeviceId(camoDev ? camoDev.deviceId : videoDevices[0].deviceId);
+      }
+    } catch {
+      // Mengabaikan jika belum diizinkan
+    }
+  }, [selectedDeviceId]);
+
+  useEffect(() => {
+    fetchDevices();
+  }, [fetchDevices]);
+
+  // Menghentikan stream kamera
+  const stopCamera = useCallback(() => {
+    if (autoScanTimerRef.current) {
+      window.clearInterval(autoScanTimerRef.current);
+      autoScanTimerRef.current = null;
+    }
+    setIsAutoScan(false);
+    setTidakRapiDuration(0);
+    unorganizedStartRef.current = null;
+    setLastScanStatus(null);
+    stopAlertAudio();
+    setIsAlarmPlaying(false);
+
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setIsCameraActive(false);
+    showToast('Kamera dinonaktifkan.', 'info');
+  }, [showToast]);
+
+  // Menyalakan stream kamera
+  const startCamera = async () => {
+    try {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+      }
+
+      const constraints: MediaStreamConstraints = {
+        video: selectedDeviceId
+          ? { deviceId: { exact: selectedDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+          : { width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      };
+
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      streamRef.current = stream;
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        videoRef.current.play();
+      }
+
+      setIsCameraActive(true);
+      await fetchDevices();
+      showToast('Kamera live berhasil diaktifkan!', 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengakses kamera.';
+      showToast(`Error kamera: ${msg}. Pastikan izin kamera telah diberikan.`, 'error');
+    }
+  };
+
+  // Bersihkan kamera saat unmount
+  useEffect(() => {
+    return () => {
+      stopAlertAudio();
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+      }
+      if (autoScanTimerRef.current) {
+        window.clearInterval(autoScanTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Fungsi capture satu frame dari video ke File JPEG
+  const captureFrameToFile = useCallback((): File | null => {
+    if (!videoRef.current || !canvasRef.current) return null;
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+
+    if (video.videoWidth === 0 || video.videoHeight === 0) return null;
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+
+    const arr = dataUrl.split(',');
+    const mime = arr[0].match(/:(.*?);/)?.[1] || 'image/jpeg';
+    const bstr = atob(arr[1]);
+    let n = bstr.length;
+    const u8arr = new Uint8Array(n);
+    while (n--) {
+      u8arr[n] = bstr.charCodeAt(n);
+    }
+    return new File([u8arr], `kamera_${Date.now()}.jpg`, { type: mime });
+  }, []);
+
+  // Handler klik tombol manual "Jepret & Analisis"
+  const handleManualCapture = async () => {
+    const file = captureFrameToFile();
+    if (!file) {
+      showToast('Gagal menangkap frame kamera. Pastikan video aktif.', 'error');
+      return;
+    }
+    await onCaptureFrame(file);
+  };
+
+  // Tes putar audio alert (dengan anti-dobel)
+  const handleTestAudio = () => {
+    const played = playAlertAudio();
+    if (played) {
+      setIsAlarmPlaying(true);
+      showToast('Memutar suara notifikasi alarm Mona...', 'info');
+      // Reset status bermain setelah selesai
+      setTimeout(() => {
+        setIsAlarmPlaying(isAlertAudioPlaying());
+      }, 5000);
+    } else {
+      showToast('Suara alarm sedang aktif berputar.', 'info');
+    }
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
+    setAlertAudioMuted(nextMuted);
+    if (nextMuted) {
+      setIsAlarmPlaying(false);
+      showToast('Suara alarm dinonaktifkan (Mute).', 'info');
+    } else {
+      showToast('Suara alarm diaktifkan kembali.', 'success');
+    }
+  };
+
+  // Auto-Scan Loop
+  useEffect(() => {
+    if (!isAutoScan || !isCameraActive) {
+      if (autoScanTimerRef.current) {
+        window.clearInterval(autoScanTimerRef.current);
+        autoScanTimerRef.current = null;
+      }
+      return;
+    }
+
+    const intervalId = window.setInterval(async () => {
+      if (isLoading) return;
+      const file = captureFrameToFile();
+      if (!file) return;
+
+      try {
+        const formData = new FormData();
+        formData.append('file', file);
+        const res = await fetch('/predict', {
+          method: 'POST',
+          body: formData,
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          const isRapi = data.is_rapi;
+          const pRapi = data.prob_rapi ?? (isRapi ? 0.9 : 0.1);
+          const pBerantakan = data.prob_berantakan ?? (1.0 - pRapi);
+
+          // Update bar deteksi secara real-time
+          setProbRapi(pRapi);
+          setProbBerantakan(pBerantakan);
+          if (data.threshold) {
+            setThreshold(data.threshold);
+          }
+          setLastScanStatus(isRapi ? 'rapi' : 'berantakan');
+
+          const now = Date.now();
+          if (!isRapi) {
+            // Kondisi Tidak Rapi: Akumulasi waktu
+            if (!unorganizedStartRef.current) {
+              unorganizedStartRef.current = now;
+            }
+            const elapsedSec = (now - unorganizedStartRef.current) / 1000;
+            setTidakRapiDuration(elapsedSec);
+
+            if (elapsedSec >= alarmDuration) {
+              // Ambang pemicu waktu tercapai! Putar suara dengan proteksi anti-dobel
+              if (!isMuted) {
+                const played = playAlertAudio();
+                if (played) {
+                  setIsAlarmPlaying(true);
+                }
+              }
+            }
+          } else {
+            // Kondisi Kembali Rapi: Reset waktu dan hentikan alarm seketika
+            unorganizedStartRef.current = null;
+            setTidakRapiDuration(0);
+            setIsAlarmPlaying(false);
+            stopAlertAudio();
+          }
+        }
+      } catch {
+        // Abaikan kesalahan koneksi sementara pada auto-scan
+      }
+    }, 1800);
+
+    autoScanTimerRef.current = intervalId;
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [isAutoScan, isCameraActive, isLoading, alarmDuration, isMuted, captureFrameToFile]);
+
+  // Meluncurkan aplikasi Camo Studio desktop (OpenCV)
+  const handleLaunchDesktopCamo = async () => {
+    showToast('Membuka aplikasi Camo Studio desktop...', 'info');
+    try {
+      const res = await launchCamoApp();
+      if (res.success) {
+        showToast('Jendela Camo Studio desktop berhasil dibuka!', 'success');
+      } else {
+        showToast('Gagal membuka Camo Studio desktop.', 'error');
+      }
+    } catch {
+      showToast('Gagal menghubungi backend untuk membuka Camo Studio.', 'error');
+    }
+  };
+
+  const isTriggered = tidakRapiDuration >= alarmDuration || isAlarmPlaying;
+  const countdownRatio = Math.min(1.0, tidakRapiDuration / alarmDuration);
+
+  return (
+    <section className="bg-white/80 backdrop-blur-xl border border-emerald-200/70 rounded-2xl shadow-emerald-soft p-5 sm:p-6 flex flex-col justify-between gap-5 h-full min-h-[460px]">
+      {/* Hidden canvas for snapshotting */}
+      <canvas ref={canvasRef} className="hidden" />
+
+      <div className="flex flex-col gap-4">
+        {/* Header Section */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-bold text-emerald-950 flex items-center gap-2">
+              <Camera className="w-5 h-5 text-emerald-600" />
+              <span>Live Kamera Penataan Sepatu</span>
+            </h2>
+            <p className="text-xs text-emerald-900/65 mt-0.5">
+              Layar kamera 100% jernih — Bar deteksi probabilitas dan kontrol berada di bawah.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+              <span className={`w-2 h-2 rounded-full ${isCameraActive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'}`} />
+              {isCameraActive ? (isAutoScan ? 'Auto-Scan Aktif' : 'Video Siaga') : 'Kamera Mati'}
+            </span>
+          </div>
+        </div>
+
+        {/* =========================================================================
+            VIEWPORT KAMERA UTAMA: 100% CLEAR (BERSIH DARI OVERLAY TEKS / BANNER)
+            ========================================================================= */}
+        <div className="relative w-full aspect-video sm:h-72 rounded-2xl overflow-hidden bg-slate-950 border-2 border-emerald-300/80 shadow-md flex items-center justify-center">
+          {isCameraActive ? (
+            /* Video 100% Bersih & Bebas Halangan */
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              className="w-full h-full object-cover rounded-xl"
+            />
+          ) : (
+            /* Tampilan Saat Kamera Belum Aktif */
+            <div className="flex flex-col items-center justify-center gap-3 p-6 text-center">
+              <div className="w-16 h-16 rounded-2xl bg-emerald-900/40 border border-emerald-500/20 text-emerald-400 flex items-center justify-center text-3xl shadow-lg">
+                <Camera className="w-8 h-8" />
+              </div>
+              <div>
+                <p className="text-sm sm:text-base font-semibold text-white">
+                  Kamera Belum Dinyalakan
+                </p>
+                <p className="text-xs text-slate-400 mt-1 max-w-sm">
+                  Klik tombol di bawah untuk menyalakan video streaming kamera yang jernih dan bebas halangan.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-center gap-2.5 mt-2">
+                <button
+                  type="button"
+                  onClick={startCamera}
+                  className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 text-white font-semibold text-xs shadow-md shadow-emerald-600/30 transition flex items-center gap-2 cursor-pointer"
+                >
+                  <Camera className="w-4 h-4" />
+                  <span>Nyalakan Kamera Web</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLaunchDesktopCamo}
+                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-emerald-300 hover:text-white font-semibold text-xs border border-emerald-500/30 transition flex items-center gap-1.5 cursor-pointer"
+                  title="Buka aplikasi Camo Studio desktop dengan performa tinggi"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Buka Window Camo (60 FPS)</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* =========================================================================
+            PANEL STATUS & BAR DETEKSI PROBABILITAS LIVE (DI BAWAH KAMERA)
+            ========================================================================= */}
+        {isCameraActive && (
+          <div className="flex flex-col gap-3">
+            {/* 1. KARTU STATUS PENATAAN & BAR DETEKSI */}
+            <div className="p-4 rounded-2xl bg-gradient-to-br from-emerald-50/80 via-white to-teal-50/50 border border-emerald-200/90 shadow-sm flex flex-col gap-3">
+              {/* Baris Status Atas: Status Kerapian & Notifikasi Suara */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {/* Status Deteksi Susunan */}
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-emerald-950">Status Penataan:</span>
+                  {lastScanStatus === 'rapi' ? (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 shadow-2xs">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                      <span>RAPI (Teratur)</span>
+                    </span>
+                  ) : lastScanStatus === 'berantakan' ? (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-rose-100 text-rose-800 border border-rose-300 animate-pulse shadow-2xs">
+                      <AlertTriangle className="w-4 h-4 text-rose-600" />
+                      <span>TIDAK RAPI (Berantakan)</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200">
+                      <span>Siaga Pemindaian</span>
+                    </span>
+                  )}
+                </div>
+
+                {/* Status Notifikasi Suara Mona */}
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-emerald-950">Notifikasi Suara:</span>
+                  {isMuted ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-300">
+                      <VolumeX className="w-3 h-3 text-slate-500" />
+                      <span>Muted</span>
+                    </span>
+                  ) : isTriggered ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-red-600 text-white border border-red-500 animate-pulse shadow-sm shadow-red-500/30">
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>ALARM AKTIF! MEMUTAR SUARA 🔊</span>
+                    </span>
+                  ) : tidakRapiDuration > 0 ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                      <span>
+                        Tidak Rapi: {tidakRapiDuration.toFixed(1)}s / {alarmDuration}s (Audio dlm{' '}
+                        {(alarmDuration - tidakRapiDuration).toFixed(1)}s)
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-100/70 text-emerald-800 border border-emerald-300/70">
+                      <Volume2 className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Siaga (Target: {alarmDuration}s)</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* =========================================================================
+                  BAR DETEKSI PROBABILITAS (TEPAT DI BAWAH STATUS PENATAAN)
+                  ========================================================================= */}
+              <div className="flex flex-col gap-1.5 pt-2.5 border-t border-emerald-200/70">
+                <div className="flex items-center justify-between text-xs">
+                  <div className="flex items-center gap-1.5 font-bold">
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block shrink-0" />
+                    <span className="text-emerald-950">
+                      Peluang Rapi: {(probRapi * 100).toFixed(1)}%
+                    </span>
+                  </div>
+
+                  <span className="text-[11px] font-semibold text-emerald-800 bg-white/90 px-2 py-0.5 rounded border border-emerald-200 shadow-2xs">
+                    Batas Ambang: {(threshold * 100).toFixed(0)}%
+                  </span>
+
+                  <div className="flex items-center gap-1.5 font-bold">
+                    <span className="text-rose-950">
+                      Berantakan: {(probBerantakan * 100).toFixed(1)}%
+                    </span>
+                    <span className="w-2.5 h-2.5 rounded-full bg-rose-500 inline-block shrink-0" />
+                  </div>
+                </div>
+
+                {/* Meter Bar Probabilitas Interaktif dengan Garis Ambang Putih */}
+                <div className="relative w-full h-3 rounded-full bg-rose-100 overflow-hidden border border-emerald-200 shadow-inner flex">
+                  {/* Porsi Rapi (Hijau) */}
+                  <div
+                    className="h-full bg-gradient-to-r from-emerald-600 to-teal-500 transition-all duration-300 rounded-l-full"
+                    style={{ width: `${Math.min(100, Math.max(0, probRapi * 100))}%` }}
+                  />
+                  {/* Porsi Berantakan (Merah) */}
+                  <div
+                    className="h-full bg-gradient-to-r from-rose-500 to-red-600 transition-all duration-300 rounded-r-full flex-1"
+                  />
+                  {/* Garis Penanda Ambang Batas (Threshold 44%) */}
+                  <div
+                    className="absolute top-0 bottom-0 w-0.5 bg-white shadow-md z-10"
+                    style={{ left: `${threshold * 100}%` }}
+                    title={`Ambang Batas: ${(threshold * 100).toFixed(0)}%`}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between text-[10px] text-emerald-900/60 font-medium px-0.5">
+                  <span>0% (Berantakan Total)</span>
+                  <span>Garis Putih: Ambang Minimal Rapi ({(threshold * 100).toFixed(0)}%)</span>
+                  <span>100% (Rapi Sempurna)</span>
+                </div>
+              </div>
+
+              {/* Progress Bar Hitung Mundur Menuju Alarm (Bila Sepatu Tidak Rapi) */}
+              {tidakRapiDuration > 0 && !isMuted && (
+                <div className="w-full flex flex-col gap-1 pt-1.5 border-t border-amber-200/60">
+                  <div className="flex justify-between text-[11px] font-semibold text-amber-900 px-0.5">
+                    <span>Hitung Mundur Alarm Notifikasi Mona:</span>
+                    <span>
+                      {tidakRapiDuration.toFixed(1)}s / {alarmDuration}s ({Math.max(0, alarmDuration - tidakRapiDuration).toFixed(1)}s tersisa)
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-slate-200 overflow-hidden border border-slate-300/60">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        countdownRatio >= 1.0
+                          ? 'bg-red-600 animate-pulse'
+                          : countdownRatio > 0.6
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                      }`}
+                      style={{ width: `${countdownRatio * 100}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 2. PENGATURAN KAMERA & DURASI ALARM */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 p-3 rounded-xl bg-emerald-50/50 border border-emerald-200/70 text-xs">
+              {/* Dropdown Pilihan Kamera (Col 6) */}
+              <div className="sm:col-span-6 flex items-center gap-2">
+                <span className="font-semibold text-emerald-950 shrink-0">Sumber Kamera:</span>
+                <select
+                  value={selectedDeviceId}
+                  onChange={(e) => {
+                    setSelectedDeviceId(e.target.value);
+                    setTimeout(() => startCamera(), 100);
+                  }}
+                  className="w-full bg-white border border-emerald-200 rounded-lg px-2.5 py-1.5 text-xs text-emerald-950 outline-none focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
+                >
+                  {devices.map((d, idx) => (
+                    <option key={d.deviceId || idx} value={d.deviceId}>
+                      {d.label || `Kamera ${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Pengaturan Durasi Alarm (Col 4) */}
+              <div className="sm:col-span-4 flex items-center gap-2">
+                <Sliders className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                <span className="font-semibold text-emerald-950 shrink-0">Durasi Alarm:</span>
+                <div className="flex items-center gap-1 bg-white border border-emerald-200 rounded-lg p-0.5 shadow-2xs">
+                  <button
+                    type="button"
+                    onClick={() => setAlarmDuration((prev) => Math.max(1, prev - 1))}
+                    title="Kurangi durasi 1 detik"
+                    className="w-6 h-6 flex items-center justify-center rounded hover:bg-emerald-100 text-emerald-800 font-bold transition cursor-pointer"
+                  >
+                    -
+                  </button>
+                  <span className="px-2 font-bold text-emerald-950">{alarmDuration}s</span>
+                  <button
+                    type="button"
+                    onClick={() => setAlarmDuration((prev) => Math.min(30, prev + 1))}
+                    title="Tambah durasi 1 detik"
+                    className="w-6 h-6 flex items-center justify-center rounded hover:bg-emerald-100 text-emerald-800 font-bold transition cursor-pointer"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+
+              {/* Tombol Mute & Tes Suara (Col 2) */}
+              <div className="sm:col-span-2 flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleToggleMute}
+                  title={isMuted ? 'Nyalakan Suara Alarm' : 'Matikan Suara Alarm (Mute)'}
+                  className={`p-2 rounded-lg border transition cursor-pointer ${
+                    isMuted
+                      ? 'bg-rose-50 border-rose-300 text-rose-700'
+                      : 'bg-white border-emerald-200 text-emerald-800 hover:bg-emerald-50'
+                  }`}
+                >
+                  {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleTestAudio}
+                  title="Tes Bunyikan Audio Mona Sekarang"
+                  className="p-2 rounded-lg bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-50 hover:text-emerald-900 transition flex items-center gap-1 cursor-pointer"
+                >
+                  <Music className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* 3. TOOLBAR TOMBOL KONTROL STREAMING */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => setIsAutoScan(!isAutoScan)}
+                className={`py-2 px-3 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-2 border cursor-pointer ${
+                  isAutoScan
+                    ? 'bg-amber-500 hover:bg-amber-600 text-white border-amber-600 shadow-sm'
+                    : 'bg-emerald-100/70 hover:bg-emerald-200/80 text-emerald-900 border-emerald-300/80'
+                }`}
+              >
+                {isAutoScan ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                <span>{isAutoScan ? 'Hentikan Auto-Scan' : 'Mulai Auto-Scan'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={stopCamera}
+                className="py-2 px-3 rounded-xl bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 hover:border-rose-300 font-semibold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <VideoOff className="w-3.5 h-3.5" />
+                <span>Matikan Kamera</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleLaunchDesktopCamo}
+                className="col-span-2 sm:col-span-1 py-2 px-3 rounded-xl bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
+                title="Buka jendela Camo Studio desktop untuk performa 60 FPS"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Camo Desktop</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Tombol Utama: Jepret & Analisis AI */}
+      <div className="pt-3 border-t border-emerald-100 mt-3">
+        <button
+          type="button"
+          disabled={!isCameraActive || isLoading}
+          onClick={handleManualCapture}
+          className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-emerald-600 via-green-600 to-teal-500 hover:from-emerald-500 hover:via-green-500 hover:to-teal-400 active:scale-[0.99] text-white font-semibold text-sm shadow-md shadow-emerald-600/25 hover:shadow-emerald-glow transition-all duration-200 flex items-center justify-center gap-2.5 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+        >
+          {isLoading ? (
+            <>
+              <RefreshCw className="w-4 h-4 animate-spin" />
+              <span>Menganalisis Susunan Sepatu...</span>
+            </>
+          ) : (
+            <>
+              <Cpu className="w-4 h-4" />
+              <span>📸 Jepret &amp; Klasifikasikan Sekarang</span>
+            </>
+          )}
+        </button>
+      </div>
+    </section>
+  );
+};

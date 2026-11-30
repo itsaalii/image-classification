@@ -329,8 +329,9 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
     pred_thread = threading.Thread(target=live_predictor_worker, daemon=True)
     pred_thread.start()
     
-    # Variabel Snapshot [SPACE]
+    # Variabel Snapshot [SPACE] & Tampilan Bersih [C]
     is_frozen = False
+    is_clean_view = False
     frozen_frame = None
     frozen_header = ""
     frozen_detail = ""
@@ -340,6 +341,7 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
     print(" 👟 SISTEM DETEKSI PENATAAN SEPATU LIVE AKTIF:")
     print("   - Persentase & Klasifikasi dihitung secara LIVE REAL-TIME.")
     print(f"   - Notifikasi Audio Otomatis : AKTIF (Ambang: {alarm_duration_sec:.1f} detik tidak rapi)")
+    print("   - Tombol [C]       : Toggle Mode Layar Bersih (Clear View / Sembunyikan HUD)")
     print("   - Tombol [+] / [=] : Tambah rentang waktu pemicu alarm (+1 detik)")
     print("   - Tombol [-] / [_] : Kurangi rentang waktu pemicu alarm (-1 detik)")
     print("   - Tombol [M]       : Mute / Unmute notifikasi suara alarm")
@@ -431,6 +433,10 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
                 print(f"    Tersimpan ke: {fname}")
             else:
                 print("[+] Mode Live Streaming dilanjutkan...")
+        elif key in [ord('c'), ord('C')]: # Toggle Clear View (Layar Bersih)
+            is_clean_view = not is_clean_view
+            v_status = "LAYAR BERSIH (CLEAR VIEW - Tanpa HUD)" if is_clean_view else "LENGKAP (FULL HUD AKTIF)"
+            print(f"[+] Tampilan Kamera: {v_status}")
         elif key in [ord('+'), ord('='), 171, 107]: # Tambah durasi (+1 detik)
             alarm_duration_sec = min(max_duration, alarm_duration_sec + 1.0)
             print(f"[+] Durasi Pemicu Alarm Ditambah: {alarm_duration_sec:.1f} detik")
@@ -450,87 +456,97 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
         # ----------------------------------------------------------------------
         display_frame = frozen_frame.copy() if is_frozen else frame.copy()
         h, w, _ = display_frame.shape
-        
-        # Banner Transparan Atas (HUD) - Tinggi 125 piksel
-        hud_h = 125
-        overlay = display_frame.copy()
-        cv2.rectangle(overlay, (0, 0), (w, hud_h), (14, 14, 18), -1)
-        cv2.addWeighted(overlay, 0.85, display_frame, 0.15, 0, display_frame)
-        
-        if is_frozen:
-            # Tampilan Saat Terkunci (Snapshot Mode)
-            cv2.putText(display_frame, frozen_header, (20, 42), cv2.FONT_HERSHEY_DUPLEX, 1.05, frozen_color, 2)
-            cv2.putText(display_frame, frozen_detail, (22, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (230, 230, 230), 1)
-            cv2.putText(display_frame, f"[FOTO DIKUNCI & TERSIMPAN] - TEKAN [SPACE] UNTUK KEMBALI LIVE", (w - 630, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (100, 255, 255), 1)
-            cv2.putText(display_frame, f"ALARM AUDIO: DIJEDA SEMENTARA | Rentang Target: {alarm_duration_sec:.1f}s", (22, 106), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (180, 180, 180), 1)
-        else:
-            # Tampilan Saat Live Scanning
-            live_is_rapi = curr_smooth_prob >= optimal_th
-            live_conf = (curr_smooth_prob if live_is_rapi else (1.0 - curr_smooth_prob)) * 100
-            live_color = (0, 220, 0) if live_is_rapi else (0, 0, 240)
-            live_label = "PENATAAN RAPI" if live_is_rapi else "PENATAAN BERANTAKAN"
-            
-            header_text = f"LIVE: {live_label} ({live_conf:.1f}%)"
-            sub_text = f"Peluang Rapi: {curr_smooth_prob:.1%} | Peluang Berantakan: {(1-curr_smooth_prob):.1%} | Ambang: {optimal_th:.2f} | Latensi: {curr_latency:.2f}s"
-            
-            # Baris 1: Status Utama & Titik Deteksi
-            cv2.circle(display_frame, (35, 38), 10, live_color, -1)
-            cv2.putText(display_frame, header_text, (55, 45), cv2.FONT_HERSHEY_DUPLEX, 0.95, live_color, 2)
-            
-            # Baris 2: Detail Probabilitas
-            cv2.putText(display_frame, sub_text, (25, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (230, 230, 230), 1)
-            
-            # Baris 3: Widget Status Alarm Audio & Countdown Timer
-            if audio_notifier.is_muted:
-                alarm_hud_text = f"[ALARM MUTE] Suara dinonaktifkan. Tekan [M] untuk mengaktifkan | Target: {alarm_duration_sec:.1f}s"
-                cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (160, 160, 160), 1)
-            elif live_is_rapi:
-                alarm_hud_text = f"[ALARM SIAGA] Pemicu: {alarm_duration_sec:.1f}s tidak rapi | Status: RAPI (Aman)"
-                cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 220, 180), 1)
-            else:
-                # Keadaan TIDAK RAPI: Hitung sisa waktu dan visualisasikan progress bar
-                elapsed = (now - tidak_rapi_start_time) if tidak_rapi_start_time else 0.0
-                if elapsed < alarm_duration_sec:
-                    sisa = max(0.0, alarm_duration_sec - elapsed)
-                    alarm_hud_text = f"[PERINGATAN] Tidak Rapi: {elapsed:.1f}s / {alarm_duration_sec:.1f}s -> Audio aktif dalam {sisa:.1f}s!"
-                    cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 190, 255), 1)
-                    
-                    # Mini Progress Bar Countdown
-                    pbar_w, pbar_h = 240, 10
-                    pbar_x, pbar_y = w - pbar_w - 25, 98
-                    cv2.rectangle(display_frame, (pbar_x, pbar_y), (pbar_x + pbar_w, pbar_y + pbar_h), (40, 40, 45), -1)
-                    ratio = min(1.0, elapsed / alarm_duration_sec)
-                    fill_w = int(pbar_w * ratio)
-                    # Transisi warna: Kuning -> Oranye/Merah
-                    bar_b = int(255 * (1.0 - ratio))
-                    bar_g = int(180 * (1.0 - ratio * 0.7))
-                    cv2.rectangle(display_frame, (pbar_x, pbar_y), (pbar_x + fill_w, pbar_y + pbar_h), (0, bar_g, 255), -1)
-                    cv2.rectangle(display_frame, (pbar_x, pbar_y), (pbar_x + pbar_w, pbar_y + pbar_h), (100, 100, 100), 1)
-                else:
-                    # Ambang Waktu Tercapai: ALARM AKTIF & BERSUARA
-                    blink = (int(now * 3) % 2) == 0
-                    alert_color = (0, 0, 255) if blink else (0, 140, 255)
-                    audio_state_txt = "MEMUTAR SUARA NOTIFIKASI..." if audio_notifier.is_playing else "MENUNGGU PEMBERSIHAN..."
-                    alarm_hud_text = f"[ALARM AKTIF!] Sepatu Tidak Rapi >= {alarm_duration_sec:.1f}s | {audio_state_txt}"
-                    cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_DUPLEX, 0.52, alert_color, 2)
-            
-            # Bar Visual Live Probabilitas di Kanan Atas
-            bar_w, bar_h = 240, 18
-            bar_x, bar_y = w - bar_w - 25, 28
-            cv2.rectangle(display_frame, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (60, 60, 60), 1)
-            fill_w = int(bar_w * curr_smooth_prob)
-            cv2.rectangle(display_frame, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), live_color, -1)
-            # Garis Ambang Batas (Threshold)
-            th_x = int(bar_x + bar_w * optimal_th)
-            cv2.line(display_frame, (th_x, bar_y - 4), (th_x, bar_y + bar_h + 4), (255, 255, 255), 2)
-            cv2.putText(display_frame, f"Rapi: {curr_smooth_prob*100:.0f}%", (bar_x, bar_y + 35), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (200, 200, 200), 1)
-            cv2.putText(display_frame, f"Th: {optimal_th:.2f}", (th_x - 18, bar_y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1)
 
-        # Banner Bawah (Footer Kontrol)
-        cv2.rectangle(display_frame, (0, h - 35), (w, h), (14, 14, 18), -1)
-        mode_str = "STATUS: TERKUNCI" if is_frozen else "STATUS: LIVE"
-        footer_txt = f"{mode_str} | [SPACE] Jepret | [TAB] Cam | [+/-] Ubah Durasi Alarm ({alarm_duration_sec:.0f}s) | [M] Mute | [T] Tes Suara | [Q] Keluar"
-        cv2.putText(display_frame, footer_txt, (15, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (215, 215, 215), 1)
+        if not is_clean_view:
+            # Banner Transparan Atas (HUD) - Tinggi 125 piksel
+            hud_h = 125
+            overlay = display_frame.copy()
+            cv2.rectangle(overlay, (0, 0), (w, hud_h), (14, 14, 18), -1)
+            cv2.addWeighted(overlay, 0.85, display_frame, 0.15, 0, display_frame)
+            
+            if is_frozen:
+                # Tampilan Saat Terkunci (Snapshot Mode)
+                cv2.putText(display_frame, frozen_header, (20, 42), cv2.FONT_HERSHEY_DUPLEX, 1.05, frozen_color, 2)
+                cv2.putText(display_frame, frozen_detail, (22, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (230, 230, 230), 1)
+                cv2.putText(display_frame, f"[FOTO DIKUNCI & TERSIMPAN] - TEKAN [SPACE] UNTUK KEMBALI LIVE", (w - 630, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (100, 255, 255), 1)
+                cv2.putText(display_frame, f"ALARM AUDIO: DIJEDA SEMENTARA | Rentang Target: {alarm_duration_sec:.1f}s", (22, 106), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (180, 180, 180), 1)
+            else:
+                # Tampilan Saat Live Scanning
+                live_is_rapi = curr_smooth_prob >= optimal_th
+                live_conf = (curr_smooth_prob if live_is_rapi else (1.0 - curr_smooth_prob)) * 100
+                live_color = (0, 220, 0) if live_is_rapi else (0, 0, 240)
+                live_label = "PENATAAN RAPI" if live_is_rapi else "PENATAAN BERANTAKAN"
+                
+                header_text = f"LIVE: {live_label} ({live_conf:.1f}%)"
+                sub_text = f"Peluang Rapi: {curr_smooth_prob:.1%} | Peluang Berantakan: {(1-curr_smooth_prob):.1%} | Ambang: {optimal_th:.2f} | Latensi: {curr_latency:.2f}s"
+                
+                # Baris 1: Status Utama & Titik Deteksi
+                cv2.circle(display_frame, (35, 38), 10, live_color, -1)
+                cv2.putText(display_frame, header_text, (55, 45), cv2.FONT_HERSHEY_DUPLEX, 0.95, live_color, 2)
+                
+                # Baris 2: Detail Probabilitas
+                cv2.putText(display_frame, sub_text, (25, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (230, 230, 230), 1)
+                
+                # Baris 3: Widget Status Alarm Audio & Countdown Timer
+                if audio_notifier.is_muted:
+                    alarm_hud_text = f"[ALARM MUTE] Suara dinonaktifkan. Tekan [M] untuk mengaktifkan | Target: {alarm_duration_sec:.1f}s"
+                    cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (160, 160, 160), 1)
+                elif live_is_rapi:
+                    alarm_hud_text = f"[ALARM SIAGA] Pemicu: {alarm_duration_sec:.1f}s tidak rapi | Status: RAPI (Aman)"
+                    cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 220, 180), 1)
+                else:
+                    # Keadaan TIDAK RAPI: Hitung sisa waktu dan visualisasikan progress bar
+                    elapsed = (now - tidak_rapi_start_time) if tidak_rapi_start_time else 0.0
+                    if elapsed < alarm_duration_sec:
+                        sisa = max(0.0, alarm_duration_sec - elapsed)
+                        alarm_hud_text = f"[PERINGATAN] Tidak Rapi: {elapsed:.1f}s / {alarm_duration_sec:.1f}s -> Audio aktif dalam {sisa:.1f}s!"
+                        cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 190, 255), 1)
+                        
+                        # Mini Progress Bar Countdown
+                        pbar_w, pbar_h = 240, 10
+                        pbar_x, pbar_y = w - pbar_w - 25, 98
+                        cv2.rectangle(display_frame, (pbar_x, pbar_y), (pbar_x + pbar_w, pbar_y + pbar_h), (40, 40, 45), -1)
+                        ratio = min(1.0, elapsed / alarm_duration_sec)
+                        fill_w = int(pbar_w * ratio)
+                        # Transisi warna: Kuning -> Oranye/Merah
+                        bar_b = int(255 * (1.0 - ratio))
+                        bar_g = int(180 * (1.0 - ratio * 0.7))
+                        cv2.rectangle(display_frame, (pbar_x, pbar_y), (pbar_x + fill_w, pbar_y + pbar_h), (0, bar_g, 255), -1)
+                        cv2.rectangle(display_frame, (pbar_x, pbar_y), (pbar_x + pbar_w, pbar_y + pbar_h), (100, 100, 100), 1)
+                    else:
+                        # Ambang Waktu Tercapai: ALARM AKTIF & BERSUARA
+                        blink = (int(now * 3) % 2) == 0
+                        alert_color = (0, 0, 255) if blink else (0, 140, 255)
+                        audio_state_txt = "MEMUTAR SUARA NOTIFIKASI..." if audio_notifier.is_playing else "MENUNGGU PEMBERSIHAN..."
+                        alarm_hud_text = f"[ALARM AKTIF!] Sepatu Tidak Rapi >= {alarm_duration_sec:.1f}s | {audio_state_txt}"
+                        cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_DUPLEX, 0.52, alert_color, 2)
+                
+                # Bar Visual Live Probabilitas di Kanan Atas
+                bar_w, bar_h = 240, 18
+                bar_x, bar_y = w - bar_w - 25, 28
+                cv2.rectangle(display_frame, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (60, 60, 60), 1)
+                fill_w = int(bar_w * curr_smooth_prob)
+                cv2.rectangle(display_frame, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), live_color, -1)
+                # Garis Ambang Batas (Threshold)
+                th_x = int(bar_x + bar_w * optimal_th)
+                cv2.line(display_frame, (th_x, bar_y - 4), (th_x, bar_y + bar_h + 4), (255, 255, 255), 2)
+                cv2.putText(display_frame, f"Rapi: {curr_smooth_prob*100:.0f}%", (bar_x, bar_y + 35), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (200, 200, 200), 1)
+                cv2.putText(display_frame, f"Th: {optimal_th:.2f}", (th_x - 18, bar_y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1)
+
+            # Banner Bawah (Footer Kontrol)
+            cv2.rectangle(display_frame, (0, h - 35), (w, h), (14, 14, 18), -1)
+            mode_str = "STATUS: TERKUNCI" if is_frozen else "STATUS: LIVE"
+            footer_txt = f"{mode_str} | [C] Layar Bersih | [SPACE] Jepret | [TAB] Cam | [+/-] Alarm ({alarm_duration_sec:.0f}s) | [M] Mute | [Q] Keluar"
+            cv2.putText(display_frame, footer_txt, (15, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (215, 215, 215), 1)
+        else:
+            # MODE CLEAR VIEW: Layar 100% bersih tanpa banner penutup yang menghalangi sepatu
+            # Hanya tampilkan baris indikator minimalis transparan di paling bawah
+            live_is_rapi = curr_smooth_prob >= optimal_th
+            badge_color = (0, 220, 0) if live_is_rapi else (0, 0, 240)
+            status_word = "RAPI" if live_is_rapi else "BERANTAKAN"
+            cv2.circle(display_frame, (20, h - 16), 7, badge_color, -1)
+            clear_info = f"[CLEAR VIEW] Status: {status_word} ({curr_smooth_prob*100:.0f}%) | Tekan [C] untuk tampilkan HUD penuh | [Q] Keluar"
+            cv2.putText(display_frame, clear_info, (35, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (230, 230, 230), 1)
         
         cv2.imshow(win_name, display_frame)
         
