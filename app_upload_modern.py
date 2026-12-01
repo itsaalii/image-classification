@@ -226,9 +226,16 @@ def serve_audio_alert():
 # Endpoint untuk membuka aplikasi Camo Studio Desktop
 @app.route('/api/launch-camo', methods=['POST'])
 def launch_camo():
+    if sys.platform != 'win32' and not os.environ.get('DISPLAY'):
+        return jsonify({
+            'success': False,
+            'error': 'Camo Studio desktop hanya tersedia di desktop lokal dengan GUI/kamera.'
+        }), 400
     try:
         import subprocess
         camo_script = os.path.join(BASE_DIR, 'camo_kamera_hp.py')
+        if not os.path.exists(camo_script):
+            return jsonify({'success': False, 'error': 'Skrip camo_kamera_hp.py tidak ditemukan'}), 404
         subprocess.Popen([sys.executable, camo_script])
         return jsonify({'success': True, 'message': 'Jendela Camo Studio berhasil dibuka'})
     except Exception as e:
@@ -268,17 +275,22 @@ def find_available_port(start_port=5000, max_attempts=20):
     return start_port
 
 def run_app():
-    port = find_available_port(5000)
-    url = f"http://127.0.0.1:{port}"
+    host = os.environ.get('HOST', '127.0.0.1')
+    env_port = os.environ.get('PORT')
+    port = int(env_port) if env_port else find_available_port(5000)
+    open_browser = os.environ.get('OPEN_BROWSER', '1') == '1'
+    url = f"http://{host}:{port}"
     print("\n" + "=" * 75)
     print(" 👟 SHOESENSE AI - REACT 19 + TYPESCRIPT + VITE + TAILWIND CSS")
     print(f" [+] Server berjalan di : {url}")
     print(f" [+] Frontend Build     : {FRONTEND_DIST}")
-    print(" [+] Membuka antarmuka otomatis di browser default Anda...")
+    if open_browser:
+        print(" [+] Membuka antarmuka otomatis di browser default Anda...")
     print("=" * 75 + "\n")
 
-    threading.Timer(1.2, lambda: webbrowser.open(url)).start()
-    app.run(host='127.0.0.1', port=port, debug=False)
+    if open_browser:
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+    app.run(host=host, port=port, debug=False)
 
 if __name__ == '__main__':
     run_app()
