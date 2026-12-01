@@ -25,7 +25,7 @@ export function playAlertAudio(): boolean {
     const audio = getAlertAudio();
 
     // Pencegahan Suara Dobel: jika audio sedang berputar, jangan timpa / dobelkan
-    if (!audio.paused && !audio.ended && audio.currentTime > 0) {
+    if (!audio.paused && !audio.ended) {
       return false;
     }
 

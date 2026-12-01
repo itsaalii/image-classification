@@ -15,16 +15,38 @@ interface Toast {
   type: 'success' | 'error' | 'info';
 }
 
+const HISTORY_STORAGE_KEY = 'shoesense_history_v1';
+
+function loadSavedHistory(): HistoryItem[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export function App() {
   const [currentMode, setCurrentMode] = useState<'image' | 'camera'>('image');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [currentResult, setCurrentResult] = useState<PredictionResponse | null>(null);
   const [currentImageUrl, setCurrentImageUrl] = useState<string | null>(null);
-  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [history, setHistory] = useState<HistoryItem[]>(() => loadSavedHistory());
   const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
   const [modelInfo, setModelInfo] = useState<ModelInfo | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
+
+  // Simpan riwayat ke localStorage agar tidak hilang
+  useEffect(() => {
+    try {
+      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
+    } catch {
+      // Abaikan jika localStorage penuh / diblokir
+    }
+  }, [history]);
 
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
     const id = `${Date.now()}-${Math.random()}`;
