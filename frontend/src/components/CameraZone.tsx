@@ -415,7 +415,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
         {/* =========================================================================
             VIEWPORT KAMERA UTAMA: 100% CLEAR (BERSIH DARI OVERLAY TEKS / BANNER)
             ========================================================================= */}
-        <div className="relative w-full aspect-video sm:h-72 rounded-2xl overflow-hidden bg-slate-950 border-2 border-emerald-300/80 shadow-md flex items-center justify-center">
+        <div className="relative w-full aspect-video sm:h-72 rounded-2xl overflow-hidden bg-white border-2 border-emerald-300/80 shadow-md flex items-center justify-center">
           {isCameraActive ? (
             /* Video 100% Bersih & Bebas Halangan */
             <video
@@ -428,14 +428,14 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
           ) : (
             /* Tampilan Saat Kamera Belum Aktif */
             <div className="flex flex-col items-center justify-center gap-3 p-6 text-center">
-              <div className="w-16 h-16 rounded-2xl bg-emerald-900/40 border border-emerald-500/20 text-emerald-400 flex items-center justify-center text-3xl shadow-lg">
+              <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-emerald-100 to-teal-100 border border-emerald-200/80 text-emerald-700 flex items-center justify-center text-3xl shadow-sm">
                 <Camera className="w-8 h-8" />
               </div>
               <div>
-                <p className="text-sm sm:text-base font-semibold text-white">
+                <p className="text-sm sm:text-base font-semibold text-emerald-950">
                   Kamera Belum Dinyalakan
                 </p>
-                <p className="text-xs text-slate-400 mt-1 max-w-sm">
+                <p className="text-xs text-emerald-900/65 mt-1 max-w-sm">
                   Klik tombol di bawah untuk menyalakan video streaming kamera yang jernih dan bebas halangan.
                 </p>
               </div>
@@ -452,7 +452,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
                 <button
                   type="button"
                   onClick={handleLaunchDesktopCamo}
-                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-emerald-300 hover:text-white font-semibold text-xs border border-emerald-500/30 transition flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 py-2.5 rounded-xl bg-white hover:bg-emerald-50 text-emerald-800 hover:text-emerald-950 font-semibold text-xs border border-emerald-200 shadow-2xs transition flex items-center gap-1.5 cursor-pointer"
                   title="Buka aplikasi Camo Studio desktop dengan performa tinggi"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
