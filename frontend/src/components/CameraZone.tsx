@@ -51,7 +51,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
   // Nilai Probabilitas Deteksi Live
   const [probRapi, setProbRapi] = useState<number>(0.5);
   const [probBerantakan, setProbBerantakan] = useState<number>(0.5);
-  const [threshold, setThreshold] = useState<number>(0.44);
+  const [threshold, setThreshold] = useState<number>(0.48);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -571,7 +571,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
                 <div
                   className="h-full bg-gradient-to-r from-rose-500 to-red-600 transition-all duration-300 rounded-r-full flex-1"
                 />
-                {/* Garis Penanda Ambang Batas (Threshold 44%) */}
+                {/* Garis Penanda Ambang Batas (Threshold) */}
                 <div
                   className="absolute top-0 bottom-0 w-0.5 bg-white shadow-md z-10"
                   style={{ left: `${threshold * 100}%` }}

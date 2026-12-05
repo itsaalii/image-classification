@@ -23,9 +23,12 @@ export interface ModelInfo {
   total_fitur: number;
   fitur_cols: string[];
   kategori_fitur: {
-    rgb: number;
+    illumination?: number;
+    rgb?: number;
     glcm: number;
     edge: number;
+    hog?: number;
+    hough?: number;
     shape: number;
     sift?: number;
   };

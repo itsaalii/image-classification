@@ -65,13 +65,13 @@ export function App() {
       .catch(() => {
         // Fallback default info
         setModelInfo({
-          nama_model: 'Weighted Soft Voting Ensemble (SVM:2, ET:2, GB:1)',
-          akurasi: 0.9783,
-          roc_auc: 0.9976,
-          threshold: 0.44,
-          total_fitur: 24,
+          nama_model: 'Regularized Weighted Soft Voting Ensemble (SVM:2, ET:2, GB:1.5, LR:1)',
+          akurasi: 0.8931,
+          roc_auc: 0.9395,
+          threshold: 0.48,
+          total_fitur: 43,
           fitur_cols: [],
-          kategori_fitur: { rgb: 9, glcm: 5, edge: 4, shape: 6 },
+          kategori_fitur: { illumination: 3, glcm: 9, edge: 4, hog: 11, hough: 4, shape: 6, sift: 6 },
         });
       });
   }, []);
@@ -208,7 +208,7 @@ export function App() {
       <Header
         currentMode={currentMode}
         onSwitchMode={setCurrentMode}
-        accuracy={modelInfo?.akurasi ?? 0.9783}
+        accuracy={modelInfo?.akurasi ?? 0.8931}
       />
 
       {/* 2 & 3. Main Workspace: 2 Column Grid */}

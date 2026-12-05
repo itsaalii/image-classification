@@ -1,15 +1,16 @@
 """
 ================================================================================
 KLASIFIKASI CITRA PENATAAN SEPATU MENGGUNAKAN CAMO STUDIO (KAMERA HP)
-METODE: WEIGHTED SOFT VOTING ENSEMBLE (24 FITUR HANDCRAFTED: WARNA, TEKSTUR, TEPI, BENTUK)
+METODE: REGULARIZED WEIGHTED SOFT VOTING ENSEMBLE (43 FITUR DOMAIN-INVARIANT)
 FITUR: LIVE REAL-TIME PROBABILITY + TEMPORAL SMOOTHING + NOTIFIKASI AUDIO ELEVENLABS
 ================================================================================
 Aplikasi ini membaca stream langsung dari kamera HP melalui Camo Studio (Virtual Camera)
 dengan sistem multithreading berkecepatan tinggi:
 1. Video Preview Full 60 FPS (tanpa lag / patah-patah).
-2. Live Tracking Probabilitas: Terus menghitung persentase secara real-time.
+2. Live Tracking Probabilitas: Terus menghitung persentase secara real-time
+   pada area ROI tengah (1:1 aspect-ratio-safe) agar tahan distorsi 16:9.
 3. Temporal Smoothing (EMA): Menstabilkan fluktuasi noise sensor kamera agar
-   angka akurasi tidak loncat-loncat saat objek diam.
+   angka akurasi tidak loncat-loncat saat objek diam (mulai dari frame pertama).
 4. Notifikasi Audio Otomatis (ElevenLabs): Memutar suara notifikasi jika penataan
    sepatu terdeteksi TIDAK RAPI selama rentang waktu tertentu (default: 5 detik).
 5. Durasi Pemicu Fleksibel: Rentang waktu dapat diatur secara live via tombol [+/-]
@@ -38,8 +39,8 @@ import numpy as np
 import soundfile as sf
 import sounddevice as sd
 from datetime import datetime
-from scipy.stats import skew
-from skimage.feature import graycomatrix, graycoprops
+
+from feature_extractor import extract_43_features
 
 # Path default file audio notifikasi
 DEFAULT_AUDIO_FILENAME = 'ElevenLabs_2026-11-30T16_04_28_Mona - Storyteller_pvc_s50_sim75_v4.mp3'
@@ -58,77 +59,25 @@ def load_extratrees_bundle(bundle_path='model_terbaik_penataan_sepatu.pkl'):
     print(f"[+] Memuat model klasifikasi dari '{bundle_path}'...")
     bundle = joblib.load(bundle_path)
     meta = bundle.get('metadata', {})
-    name = meta.get('nama_model', bundle.get('method_name', 'Weighted Soft Voting (SVM:2, ET:2, GB:1)'))
-    acc = bundle.get('accuracy', bundle.get('accuracy_cv', 0.9783))
-    auc = bundle.get('roc_auc', 0.9976)
+    name = meta.get('nama_model', bundle.get('method_name', 'Regularized Weighted Soft Voting (SVM:2, ET:2, GB:1.5, LR:1)'))
+    acc = bundle.get('accuracy', bundle.get('accuracy_cv', 0.8931))
+    auc = bundle.get('roc_auc', 0.9395)
     cols = bundle.get('fitur_cols', [])
-    th = bundle.get('optimal_threshold', 0.44)
+    th = bundle.get('optimal_threshold', 0.48)
     print(f"[+] Metode Aktif : {name}")
-    print(f"[+] Total Fitur  : {len(cols)} Fitur Handcrafted (9 Warna RGB, 5 GLCM CLAHE, 4 Tepi, 6 Bentuk)")
-    print(f"[+] Akurasi CV   : {acc:.2%} | ROC AUC: {auc:.4f} | Threshold: {th:.2f}")
+    print(f"[+] Total Fitur  : {len(cols)} Fitur Domain-Invariant (HSV, GLCM Multi-Arah, Edge, HOG, Hough, Bentuk, SIFT)")
+    print(f"[+] Akurasi CV   : {acc:.2%} (GroupCV) | ROC AUC: {auc:.4f} | Threshold: {th:.2f}")
     return bundle
 
 # ==============================================================================
-# 2. EKSTRAKSI 24 FITUR HANDCRAFTED (WARNA, TEKSTUR GLCM, TEPI, BENTUK)
-#    (100% SAMA PERSIS DENGAN PIPELINE TRAINING DI klasifikasi.ipynb)
+# 2. EKSTRAKSI 43 FITUR DOMAIN-INVARIANT (SHARED MODULE feature_extractor.py)
 # ==============================================================================
-def extract_24_features(img_bgr, fitur_cols=None, kmeans_bovw=None):
-    # Standardisasi resolusi input menjadi 512x512 piksel (konsisten dengan dataset training)
-    img_512 = cv2.resize(img_bgr, (512, 512))
-    img_rgb = cv2.cvtColor(img_512, cv2.COLOR_BGR2RGB)
-    img_gray = cv2.cvtColor(img_512, cv2.COLOR_BGR2GRAY)
-    img_res = cv2.resize(img_gray, (256, 256))
-    
-    # 1. 9 Fitur RGB (Mean, Std, Skewness)
-    r, g, b = img_rgb[:, :, 0], img_rgb[:, :, 1], img_rgb[:, :, 2]
-    fitur_dict = {
-        'mean_r': float(np.mean(r)), 'mean_g': float(np.mean(g)), 'mean_b': float(np.mean(b)),
-        'std_r': float(np.std(r)), 'std_g': float(np.std(g)), 'std_b': float(np.std(b)),
-        'skew_r': float(skew(r.ravel())), 'skew_g': float(skew(g.ravel())), 'skew_b': float(skew(b.ravel()))
-    }
-    
-    # 2. 5 Fitur Tekstur GLCM CLAHE (256x256)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    img_clahe = clahe.apply(img_res)
-    glcm = graycomatrix(img_clahe, distances=[1], angles=[0], levels=256, symmetric=True, normed=True)
-    fitur_dict['glcm_contrast'] = float(graycoprops(glcm, 'contrast')[0, 0])
-    p_norm = glcm / (np.sum(glcm) + 1e-15)
-    fitur_dict['glcm_entropy'] = float(-np.sum(p_norm * np.log2(p_norm + 1e-15)))
-    fitur_dict['glcm_correlation'] = float(graycoprops(glcm, 'correlation')[0, 0])
-    fitur_dict['glcm_energy'] = float(graycoprops(glcm, 'energy')[0, 0])
-    fitur_dict['glcm_homogeneity'] = float(graycoprops(glcm, 'homogeneity')[0, 0])
-    
-    # 3. 4 Fitur Tepi Struktural (Canny, Sobel, Laplacian)
-    canny = cv2.Canny(img_clahe, 50, 150)
-    fitur_dict['edge_density'] = float(np.mean(canny > 0))
-    sobelx = cv2.Sobel(img_clahe, cv2.CV_64F, 1, 0, ksize=3)
-    sobely = cv2.Sobel(img_clahe, cv2.CV_64F, 0, 1, ksize=3)
-    sobel_mag = np.sqrt(sobelx**2 + sobely**2)
-    fitur_dict['sobel_mean'] = float(np.mean(sobel_mag))
-    fitur_dict['sobel_std'] = float(np.std(sobel_mag))
-    laplacian = cv2.Laplacian(img_clahe, cv2.CV_64F)
-    fitur_dict['laplacian_var'] = float(np.var(laplacian))
-    
-    # 4. 6 Fitur Shape Kontur & Hu Moments
-    contours, _ = cv2.findContours(canny, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    fitur_dict['num_contours'] = len(contours)
-    areas = [cv2.contourArea(c) for c in contours if cv2.contourArea(c) > 10]
-    fitur_dict['contour_area_mean'] = float(np.mean(areas)) if len(areas) > 0 else 0.0
-    fitur_dict['contour_area_std'] = float(np.std(areas)) if len(areas) > 0 else 0.0
-    solidities = [cv2.contourArea(c)/cv2.contourArea(cv2.convexHull(c)) for c in contours if cv2.contourArea(c) > 20 and cv2.contourArea(cv2.convexHull(c)) > 0]
-    fitur_dict['contour_solidity'] = float(np.mean(solidities)) if len(solidities) > 0 else 0.0
-    hu = cv2.HuMoments(cv2.moments(canny)).flatten()
-    fitur_dict['hu_moment_1'] = float(-np.sign(hu[0]) * np.log10(abs(hu[0]) + 1e-15))
-    fitur_dict['hu_moment_2'] = float(-np.sign(hu[1]) * np.log10(abs(hu[1]) + 1e-15))
-    
-    if fitur_cols is not None:
-        x_vec = np.array([[fitur_dict[c] for c in fitur_cols]])
-    else:
-        x_vec = np.array([list(fitur_dict.values())])
-    return x_vec, fitur_dict
+def extract_features_for_camo(img_bgr, fitur_cols=None, kmeans_bovw=None):
+    return extract_43_features(img_bgr, fitur_cols=fitur_cols)
 
 # Alias kompatibilitas
-extract_48_features = extract_24_features
+extract_24_features = extract_features_for_camo
+extract_48_features = extract_features_for_camo
 
 # ==============================================================================
 # 3. DETEKSI KAMERA SISTEM
@@ -234,7 +183,7 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
     model = bundle['model']
     scaler = bundle['scaler']
     fitur_cols = bundle['fitur_cols']
-    optimal_th = float(bundle.get('optimal_threshold', 0.44))
+    optimal_th = float(bundle.get('optimal_threshold', 0.48))
     
     # Inisialisasi engine notifikasi audio ElevenLabs
     audio_notifier = AudioAlarmNotifier(audio_path)
@@ -292,13 +241,14 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
     is_running = True
     
     # Status Live Sharing Variables
+    has_first_prediction = False
     live_raw_prob_rapi = 0.5
     live_smooth_prob_rapi = 0.5
     live_latency = 0.0
     alpha_smoothing = 0.35 # Bobot Exponential Moving Average (Peredam Noise Sensor)
     
     def live_predictor_worker():
-        nonlocal live_raw_prob_rapi, live_smooth_prob_rapi, live_latency
+        nonlocal has_first_prediction, live_raw_prob_rapi, live_smooth_prob_rapi, live_latency
         while is_running:
             frame_to_process = None
             with lock:
@@ -308,16 +258,20 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
             if frame_to_process is not None:
                 t0 = time.time()
                 try:
-                    # Ekstraksi 24 Fitur Handcrafted (Warna, Tekstur GLCM, Tepi, Bentuk)
-                    x_vec, _ = extract_24_features(frame_to_process, fitur_cols)
+                    # Ekstraksi 43 Fitur Domain-Invariant pada ROI 1:1 Tengah Frame
+                    x_vec, _ = extract_43_features(frame_to_process, fitur_cols)
                     x_scaled = scaler.transform(x_vec)
-                    raw_prob = model.predict_proba(x_scaled)[0, 1]
+                    raw_prob = float(model.predict_proba(x_scaled)[0, 1])
                     dur = time.time() - t0
                     
                     with lock:
                         live_raw_prob_rapi = raw_prob
-                        # Exponential Moving Average: menstabilkan fluktuasi pencahayaan kamera
-                        live_smooth_prob_rapi = (alpha_smoothing * raw_prob) + ((1.0 - alpha_smoothing) * live_smooth_prob_rapi)
+                        if not has_first_prediction:
+                            # Mulai EMA langsung dari prediksi nyata frame pertama (tanpa bias awal 0.5)
+                            live_smooth_prob_rapi = raw_prob
+                            has_first_prediction = True
+                        else:
+                            live_smooth_prob_rapi = (alpha_smoothing * raw_prob) + ((1.0 - alpha_smoothing) * live_smooth_prob_rapi)
                         live_latency = dur
                 except Exception as e:
                     if not hasattr(live_predictor_worker, '_has_printed_err'):
@@ -359,18 +313,19 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
             
         with lock:
             latest_frame = frame
+            curr_ready = has_first_prediction
             curr_smooth_prob = live_smooth_prob_rapi
             curr_raw_prob = live_raw_prob_rapi
             curr_latency = live_latency
 
-        # Evaluasi Status Klasifikasi
-        curr_is_rapi = curr_smooth_prob >= optimal_th
+        # Evaluasi Status Klasifikasi (mulai setelah frame pertama diprediksi)
+        curr_is_rapi = True if not curr_ready else (curr_smooth_prob >= optimal_th)
         now = time.time()
         
         # ----------------------------------------------------------------------
         # LOGIKA PERHITUNGAN DURASI TIDAK RAPI & PEMICU SUARA ALARM
         # ----------------------------------------------------------------------
-        if not is_frozen:
+        if curr_ready and not is_frozen:
             if not curr_is_rapi:
                 # Kondisi: PENATAAN TIDAK RAPI (BERANTAKAN)
                 if tidak_rapi_start_time is None:
@@ -458,6 +413,21 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
         h, w, _ = display_frame.shape
 
         if not is_clean_view:
+            # Panduan sudut area analisis ROI 1:1 di tengah frame (sesuai center-crop model)
+            roi_side = min(h, w)
+            rx0 = (w - roi_side) // 2
+            ry0 = max(130, (h - roi_side) // 2)
+            rx1 = rx0 + roi_side
+            ry1 = min(h - 40, (h + roi_side) // 2)
+            guide_col = (0, 210, 140) if curr_is_rapi else (0, 130, 255)
+            b_len = 24
+            for (px, py, sx, sy) in [
+                (rx0, ry0, 1, 1), (rx1, ry0, -1, 1),
+                (rx0, ry1, 1, -1), (rx1, ry1, -1, -1),
+            ]:
+                cv2.line(display_frame, (px, py), (px + sx * b_len, py), guide_col, 2)
+                cv2.line(display_frame, (px, py), (px, py + sy * b_len), guide_col, 2)
+
             # Banner Transparan Atas (HUD) - Tinggi 125 piksel
             hud_h = 125
             overlay = display_frame.copy()

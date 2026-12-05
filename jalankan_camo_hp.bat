@@ -3,7 +3,8 @@ title Klasifikasi Camo Studio (Kamera HP) - Weighted Soft Voting + Notifikasi Au
 color 0A
 echo ==============================================================================
 echo    KLASIFIKASI CITRA PENATAAN SEPATU DENGAN KAMERA HP (CAMO STUDIO)
-echo    METODE: WEIGHTED SOFT VOTING (SVM:2, ET:2, GB:1) - 24 FITUR (AKURASI 97.83%%)
+echo    METODE: REGULARIZED WEIGHTED SOFT VOTING (SVM:2, ET:2, GB:1.5, LR:1)
+echo    FITUR : 43 FITUR DOMAIN-INVARIANT (AKURASI GROUP-CV 89.31%%)
 echo    FITUR BARU: NOTIFIKASI AUDIO ALARM OTOMATIS SAAT SEPATU TIDAK RAPI
 echo ==============================================================================
 echo.

@@ -33,7 +33,7 @@ WORKDIR /app
 COPY requirements.docker.txt ./
 RUN pip install --no-cache-dir -r requirements.docker.txt
 
-COPY app_upload_modern.py model_terbaik_penataan_sepatu.pkl ./
+COPY app_upload_modern.py feature_extractor.py model_terbaik_penataan_sepatu.pkl ./
 COPY ["ElevenLabs_2026-11-30T16_04_28_Mona - Storyteller_pvc_s50_sim75_v4.mp3", "./"]
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 

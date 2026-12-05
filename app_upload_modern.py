@@ -1,7 +1,7 @@
 """
 ================================================================================
 SHOESENSE AI - REACT 19 + TYPESCRIPT + VITE + TAILWIND CSS DASHBOARD SERVER
-METODE: WEIGHTED SOFT VOTING ENSEMBLE (24 FITUR HANDCRAFTED: WARNA, TEKSTUR, TEPI, BENTUK)
+METODE: REGULARIZED WEIGHTED SOFT VOTING ENSEMBLE (43 FITUR DOMAIN-INVARIANT)
 ================================================================================
 Backend server modern berbasis Flask:
 - Melayani REST API (/predict, /api/info, /api/health) dengan dukungan CORS penuh.
@@ -22,8 +22,12 @@ import cv2
 import joblib
 import numpy as np
 from flask import Flask, request, jsonify, send_from_directory, send_file
-from scipy.stats import skew
-from skimage.feature import graycomatrix, graycoprops
+
+from feature_extractor import (
+    FEATURE_CATEGORY_COUNTS,
+    extract_43_features,
+    load_image_exif_bgr,
+)
 
 # ==============================================================================
 # 1. MEMUAT BUNDLE MODEL WEIGHTED SOFT VOTING
@@ -41,78 +45,28 @@ bundle = joblib.load(BUNDLE_PATH)
 model = bundle['model']
 scaler = bundle['scaler']
 fitur_cols = bundle['fitur_cols']
-optimal_th = float(bundle.get('optimal_threshold', 0.44))
-acc_cv = float(bundle.get('accuracy', bundle.get('accuracy_cv', 0.9783)))
-roc_auc = float(bundle.get('roc_auc', 0.9976))
+meta = bundle.get('metadata', {})
+optimal_th = float(bundle.get('optimal_threshold', 0.48))
+acc_cv = float(bundle.get('accuracy', bundle.get('accuracy_cv', 0.8931)))
+acc_simlive = float(bundle.get('accuracy_simlive', 0.8793))
+roc_auc = float(bundle.get('roc_auc', 0.9395))
+model_name = meta.get('nama_model', 'Regularized Weighted Soft Voting Ensemble (SVM:2, ET:2, GB:1.5, LR:1)')
+kategori_fitur = meta.get('kategori_fitur', FEATURE_CATEGORY_COUNTS)
 
-print(f"[+] Model Aktif   : Weighted Soft Voting Ensemble ({len(fitur_cols)} Fitur Handcrafted)")
-print(f"[+] Komposisi     : 9 Warna RGB + 5 GLCM CLAHE + 4 Tepi Struktural + 6 Bentuk Kontur")
-print(f"[+] Akurasi CV    : {acc_cv:.2%} | ROC AUC: {roc_auc:.4f} | Threshold: {optimal_th:.2f}")
+print(f"[+] Model Aktif   : {model_name} ({len(fitur_cols)} Fitur Domain-Invariant)")
+print("[+] Komposisi     : 3 HSV/Kontras + 9 GLCM Multi-Arah + 4 Tepi + 11 HOG + 4 Hough + 6 Bentuk + 6 SIFT")
+print(f"[+] Akurasi CV    : {acc_cv:.2%} (GroupCV Clean) | {acc_simlive:.2%} (SimLive) | ROC AUC: {roc_auc:.4f} | Th: {optimal_th:.2f}")
 
 # ==============================================================================
-# 2. EKSTRAKSI 24 FITUR HANDCRAFTED (WARNA, TEKSTUR GLCM, TEPI, BENTUK)
-#    (100% SAMA PERSIS DENGAN PIPELINE TRAINING DI klasifikasi.ipynb)
+# 2. EKSTRAKSI 43 FITUR DOMAIN-INVARIANT (SHARED MODULE feature_extractor.py)
 # ==============================================================================
-def extract_24_features(img_bgr):
-    # Standardisasi resolusi input menjadi 512x512 piksel (konsisten dengan dataset training)
-    img_512 = cv2.resize(img_bgr, (512, 512))
-    img_rgb = cv2.cvtColor(img_512, cv2.COLOR_BGR2RGB)
-    img_gray = cv2.cvtColor(img_512, cv2.COLOR_BGR2GRAY)
-    img_res = cv2.resize(img_gray, (256, 256))
-    
-    # 1. 9 Fitur Warna RGB (Mean, Std, Skewness)
-    r, g, b = img_rgb[:, :, 0], img_rgb[:, :, 1], img_rgb[:, :, 2]
-    fitur_dict = {
-        'mean_r': float(np.mean(r)), 'mean_g': float(np.mean(g)), 'mean_b': float(np.mean(b)),
-        'std_r': float(np.std(r)), 'std_g': float(np.std(g)), 'std_b': float(np.std(b)),
-        'skew_r': float(skew(r.ravel())), 'skew_g': float(skew(g.ravel())), 'skew_b': float(skew(b.ravel()))
-    }
-    
-    # 2. 5 Fitur Tekstur GLCM dengan Prapemrosesan CLAHE (256x256)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    img_clahe = clahe.apply(img_res)
-    glcm = graycomatrix(img_clahe, distances=[1], angles=[0], levels=256, symmetric=True, normed=True)
-    fitur_dict['glcm_contrast'] = float(graycoprops(glcm, 'contrast')[0, 0])
-    p_norm = glcm / (np.sum(glcm) + 1e-15)
-    fitur_dict['glcm_entropy'] = float(-np.sum(p_norm * np.log2(p_norm + 1e-15)))
-    fitur_dict['glcm_correlation'] = float(graycoprops(glcm, 'correlation')[0, 0])
-    fitur_dict['glcm_energy'] = float(graycoprops(glcm, 'energy')[0, 0])
-    fitur_dict['glcm_homogeneity'] = float(graycoprops(glcm, 'homogeneity')[0, 0])
-    
-    # 3. 4 Fitur Tepi Struktural (Canny, Sobel, Laplacian)
-    canny = cv2.Canny(img_clahe, 50, 150)
-    fitur_dict['edge_density'] = float(np.mean(canny > 0))
-    sobelx = cv2.Sobel(img_clahe, cv2.CV_64F, 1, 0, ksize=3)
-    sobely = cv2.Sobel(img_clahe, cv2.CV_64F, 0, 1, ksize=3)
-    sobel_mag = np.sqrt(sobelx**2 + sobely**2)
-    fitur_dict['sobel_mean'] = float(np.mean(sobel_mag))
-    fitur_dict['sobel_std'] = float(np.std(sobel_mag))
-    laplacian = cv2.Laplacian(img_clahe, cv2.CV_64F)
-    fitur_dict['laplacian_var'] = float(np.var(laplacian))
-    
-    # 4. 6 Fitur Geometri Bentuk (Kontur & Invarian Momen Hu)
-    contours, _ = cv2.findContours(canny, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    fitur_dict['num_contours'] = float(len(contours))
-    areas = [cv2.contourArea(c) for c in contours if cv2.contourArea(c) > 10]
-    fitur_dict['contour_area_mean'] = float(np.mean(areas)) if len(areas) > 0 else 0.0
-    fitur_dict['contour_area_std'] = float(np.std(areas)) if len(areas) > 0 else 0.0
-    solidities = [
-        cv2.contourArea(c) / cv2.contourArea(cv2.convexHull(c))
-        for c in contours
-        if cv2.contourArea(c) > 20 and cv2.contourArea(cv2.convexHull(c)) > 0
-    ]
-    fitur_dict['contour_solidity'] = float(np.mean(solidities)) if len(solidities) > 0 else 0.0
-    hu = cv2.HuMoments(cv2.moments(canny)).flatten()
-    fitur_dict['hu_moment_1'] = float(-np.sign(hu[0]) * np.log10(abs(hu[0]) + 1e-15))
-    fitur_dict['hu_moment_2'] = float(-np.sign(hu[1]) * np.log10(abs(hu[1]) + 1e-15))
-    
-    # Menyusun vektor fitur persis sesuai urutan kolom pada model
-    x_vec = np.array([[fitur_dict[c] for c in fitur_cols]])
-    return x_vec, fitur_dict
+def extract_features_for_model(img_bgr):
+    return extract_43_features(img_bgr, fitur_cols=fitur_cols)
 
 # Alias kompatibilitas
-extract_38_features = extract_24_features
-extract_features = extract_24_features
+extract_24_features = extract_features_for_model
+extract_38_features = extract_features_for_model
+extract_features = extract_features_for_model
 
 # ==============================================================================
 # 3. KONFIGURASI FLASK SERVER & STATIC ROUTING (REACT 19 SPA)
@@ -138,18 +92,14 @@ def health():
 @app.route('/api/info', methods=['GET'])
 def model_info():
     return jsonify({
-        'nama_model': 'Weighted Soft Voting Ensemble (SVM:2, ET:2, GB:1)',
+        'nama_model': model_name,
         'akurasi': acc_cv,
+        'akurasi_simlive': acc_simlive,
         'roc_auc': roc_auc,
         'threshold': optimal_th,
         'total_fitur': len(fitur_cols),
         'fitur_cols': fitur_cols,
-        'kategori_fitur': {
-            'rgb': 9,
-            'glcm': 5,
-            'edge': 4,
-            'shape': 6
-        }
+        'kategori_fitur': kategori_fitur,
     })
 
 @app.route('/predict', methods=['POST', 'OPTIONS'])
@@ -164,10 +114,8 @@ def predict():
     if 'file' in request.files:
         file = request.files['file']
         if file.filename != '':
-            in_memory_file = io.BytesIO()
-            file.save(in_memory_file)
-            data = np.frombuffer(in_memory_file.getvalue(), dtype=np.uint8)
-            img_bgr = cv2.imdecode(data, cv2.IMREAD_COLOR)
+            raw_bytes = file.read()
+            img_bgr = load_image_exif_bgr(raw_bytes)
 
     # Skenario 2: Base64 JSON
     elif request.is_json and 'image' in request.json:
@@ -175,15 +123,14 @@ def predict():
         if ',' in b64_str:
             b64_str = b64_str.split(',', 1)[1]
         data = base64.b64decode(b64_str)
-        nparr = np.frombuffer(data, np.uint8)
-        img_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        img_bgr = load_image_exif_bgr(data)
 
     if img_bgr is None:
         return jsonify({'error': 'Citra tidak ditemukan atau format tidak didukung (harus JPG/PNG/WEBP)'}), 400
 
     try:
-        # Ekstraksi 24 Fitur Handcrafted (Warna RGB, GLCM CLAHE, Tepi Struktural, Bentuk Kontur)
-        x_vec, fitur_dict = extract_24_features(img_bgr)
+        # Ekstraksi 43 Fitur Domain-Invariant (shared pipeline dengan training)
+        x_vec, fitur_dict = extract_features_for_model(img_bgr)
         x_scaled = scaler.transform(x_vec)
 
         # Prediksi Probabilitas Ansambel

@@ -21,7 +21,7 @@ export const ResultCard: React.FC<ResultCardProps> = ({ result, isLoading, onRes
     const text = `Hasil Klasifikasi Penataan Sepatu AI
 Status: ${isRapi ? 'Penataan Rapi' : 'Penataan Berantakan'} (${result.confidence.toFixed(1)}%)
 Waktu Inferensi: ${result.inference_time_ms || 0} ms
-Model: Weighted Soft Voting (SVM:2, ET:2, GB:1)
+Model: Regularized Weighted Soft Voting (SVM:2, ET:2, GB:1.5, LR:1)
 Distribusi:
 - Peluang Rapi: ${pRapi}%
 - Peluang Berantakan: ${pBerantakan}%
@@ -95,9 +95,9 @@ Ringkasan: ${result.summary || (isRapi ? 'Susunan sepatu rapi berpasangan sejaja
               <div className="absolute inset-0 rounded-2xl border-4 border-emerald-600 border-t-lime-400 animate-spin"></div>
               <BrainCircuit className="w-7 h-7 text-emerald-600 animate-pulse" />
             </div>
-            <h3 className="text-sm font-bold text-emerald-950">Menganalisis 24 Fitur Handcrafted...</h3>
+            <h3 className="text-sm font-bold text-emerald-950">Menganalisis 43 Fitur Domain-Invariant...</h3>
             <p className="text-xs text-emerald-800/70 mt-1">
-              Mengekstrak 9 Warna RGB, 5 GLCM CLAHE, 4 Tepi Struktural, dan 6 Bentuk Kontur
+              Mengekstrak HSV/Kontras, GLCM Multi-Arah, Tepi, HOG, Garis Hough, Kontur, dan SIFT
             </p>
             <div className="w-52 h-2 bg-emerald-100 rounded-full overflow-hidden mt-4 border border-emerald-200/70">
               <div className="h-full bg-gradient-to-r from-emerald-600 via-green-500 to-lime-400 rounded-full animate-pulse w-3/4"></div>
@@ -184,7 +184,7 @@ Ringkasan: ${result.summary || (isRapi ? 'Susunan sepatu rapi berpasangan sejaja
                 </span>
                 <span className="inline-flex items-center gap-1.5 text-emerald-900/75 font-medium">
                   <Layers className="w-3.5 h-3.5 text-teal-600" />
-                  <span>Weighted Soft Voting (SVM:2, ET:2, GB:1)</span>
+                  <span>Weighted Soft Voting (43 Fitur)</span>
                 </span>
               </div>
             </div>
