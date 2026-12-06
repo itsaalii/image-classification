@@ -2,9 +2,10 @@ import { useState, useEffect } from 'react';
 import { Header } from './components/Header';
 import { UploadZone } from './components/UploadZone';
 import { CameraZone } from './components/CameraZone';
+import { Esp32Zone } from './components/Esp32Zone';
 import { ResultCard } from './components/ResultCard';
 import { HistoryStrip } from './components/HistoryStrip';
-import type { PredictionResponse, HistoryItem, ModelInfo } from './types';
+import type { AppMode, PredictionResponse, HistoryItem, ModelInfo } from './types';
 import { classifyImage, fetchModelInfo } from './services/api';
 import { playAlertAudio } from './services/sound';
 import { CheckCircle2, AlertCircle, Info } from 'lucide-react';
@@ -29,7 +30,7 @@ function loadSavedHistory(): HistoryItem[] {
 }
 
 export function App() {
-  const [currentMode, setCurrentMode] = useState<'image' | 'camera'>('image');
+  const [currentMode, setCurrentMode] = useState<AppMode>('image');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [currentResult, setCurrentResult] = useState<PredictionResponse | null>(null);
@@ -153,6 +154,52 @@ export function App() {
     }
   };
 
+  // Hasil klasifikasi dari ESP32-CAM
+  const handleEsp32PredictionResult = (res: PredictionResponse, esp32Url: string) => {
+    setCurrentResult(res);
+
+    const displayImgUrl = res.captured_image_b64
+      ? `data:image/jpeg;base64,${res.captured_image_b64}`
+      : res.image_b64
+      ? `data:image/jpeg;base64,${res.image_b64}`
+      : null;
+    setCurrentImageUrl(displayImgUrl);
+
+    const thumbImgUrl = res.image_b64
+      ? `data:image/jpeg;base64,${res.image_b64}`
+      : displayImgUrl || undefined;
+
+    // Hindari menyimpan base64 resolusi penuh di localStorage riwayat
+    const { captured_image_b64: _omitFullImg, ...compactResult } = res;
+
+    const newHistoryItem: HistoryItem = {
+      id: `${Date.now()}-${Math.random()}`,
+      timestamp: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
+      fileName: `ESP32 (${res.device_id || esp32Url.replace(/^https?:\/\//, '')})`,
+      mode: 'esp32',
+      imageUrl: thumbImgUrl,
+      result: compactResult,
+    };
+
+    setHistory((prev) => [newHistoryItem, ...prev.slice(0, 9)]);
+    setActiveHistoryId(newHistoryItem.id);
+
+    const ledNote = res.led_sync?.enabled
+      ? res.led_sync.sent
+        ? ` • LED ESP32: ${String(res.led_sync.state).toUpperCase()}`
+        : ' • Gagal kirim sinyal LED'
+      : '';
+
+    showToast(
+      `${res.is_rapi ? 'Penataan sepatu RAPI' : 'Penataan sepatu BERANTAKAN'}${ledNote}`,
+      res.is_rapi ? 'success' : 'error'
+    );
+
+    if (!res.is_rapi) {
+      playAlertAudio();
+    }
+  };
+
   const handleClearInput = () => {
     setSelectedFile(null);
   };
@@ -223,10 +270,19 @@ export function App() {
               onClear={handleClearInput}
               onTriggerClassify={handleTriggerClassifyImage}
             />
-          ) : (
+          ) : currentMode === 'camera' ? (
             <CameraZone
               onCaptureFrame={handleCameraFrameCapture}
               isLoading={isLoading}
+              showToast={showToast}
+              latestResult={currentResult}
+            />
+          ) : (
+            <Esp32Zone
+              isLoading={isLoading}
+              onStartLoading={() => setIsLoading(true)}
+              onStopLoading={() => setIsLoading(false)}
+              onPredictionResult={handleEsp32PredictionResult}
               showToast={showToast}
               latestResult={currentResult}
             />

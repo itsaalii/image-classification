@@ -1,9 +1,10 @@
 import React from 'react';
-import { Image, Camera } from 'lucide-react';
+import { Image, Camera, Wifi } from 'lucide-react';
+import type { AppMode } from '../types';
 
 interface HeaderProps {
-  currentMode: 'image' | 'camera';
-  onSwitchMode: (mode: 'image' | 'camera') => void;
+  currentMode: AppMode;
+  onSwitchMode: (mode: AppMode) => void;
   accuracy: number;
 }
 
@@ -51,7 +52,7 @@ export const Header: React.FC<HeaderProps> = ({ currentMode, onSwitchMode, accur
         <button
           type="button"
           onClick={() => onSwitchMode('camera')}
-          className={`flex-1 md:flex-none inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm transition-all duration-200 ${
+          className={`flex-1 md:flex-none inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm transition-all duration-200 cursor-pointer ${
             currentMode === 'camera'
               ? 'bg-gradient-to-r from-emerald-600 to-teal-500 text-white font-semibold shadow-sm shadow-emerald-600/20'
               : 'text-emerald-900/75 hover:text-emerald-950 hover:bg-white/60 font-medium'
@@ -59,6 +60,18 @@ export const Header: React.FC<HeaderProps> = ({ currentMode, onSwitchMode, accur
         >
           <Camera className="w-4 h-4" />
           <span>Live Kamera</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onSwitchMode('esp32')}
+          className={`flex-1 md:flex-none inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm transition-all duration-200 cursor-pointer ${
+            currentMode === 'esp32'
+              ? 'bg-gradient-to-r from-emerald-600 to-teal-500 text-white font-semibold shadow-sm shadow-emerald-600/20'
+              : 'text-emerald-900/75 hover:text-emerald-950 hover:bg-white/60 font-medium'
+          }`}
+        >
+          <Wifi className="w-4 h-4" />
+          <span>ESP32-CAM</span>
         </button>
       </nav>
     </header>

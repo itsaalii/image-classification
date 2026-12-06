@@ -76,7 +76,14 @@ export const HistoryStrip: React.FC<HistoryStripProps> = ({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="text-[10px] font-medium text-emerald-800/60">
-                      {item.timestamp} &bull; {item.mode === 'image' ? 'Upload Foto' : item.mode === 'camera' ? 'Live Kamera' : 'Teks'}
+                      {item.timestamp} &bull;{' '}
+                      {item.mode === 'image'
+                        ? 'Upload Foto'
+                        : item.mode === 'camera'
+                        ? 'Live Kamera'
+                        : item.mode === 'esp32'
+                        ? 'ESP32-CAM'
+                        : 'Teks'}
                     </span>
                     <span className="text-[11px] font-bold text-emerald-700">
                       {item.result.confidence.toFixed(1)}%

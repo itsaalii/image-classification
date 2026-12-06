@@ -1,5 +1,15 @@
+export type AppMode = 'image' | 'camera' | 'esp32';
+
 export interface FeatureDictionary {
   [key: string]: number;
+}
+
+export interface Esp32LedSync {
+  enabled: boolean;
+  sent: boolean;
+  state?: 'on' | 'off' | string;
+  alert_led?: boolean;
+  error?: string;
 }
 
 export interface PredictionResponse {
@@ -11,8 +21,46 @@ export interface PredictionResponse {
   threshold: number;
   features: FeatureDictionary;
   image_b64?: string;
+  captured_image_b64?: string;
+  esp32_url?: string;
+  device_id?: string;
+  led_sync?: Esp32LedSync;
   inference_time_ms?: number;
   summary?: string;
+}
+
+export interface Esp32DeviceInfo {
+  url: string;
+  source: 'udp' | 'ap' | 'mdns' | 'direct' | string;
+  service?: string;
+  device_id: string;
+  board: string;
+  camera_ready: boolean;
+  ip: string;
+  sta_ip?: string;
+  ap_ip?: string;
+  ap_ssid?: string;
+  wifi_connected?: boolean;
+  ssid?: string;
+  rssi: number;
+  hostname?: string;
+  port?: number;
+  alert_led: boolean;
+  capture_count?: number;
+}
+
+export interface Esp32DiscoveryResponse {
+  found: boolean;
+  primary_url: string | null;
+  devices: Esp32DeviceInfo[];
+  checked: string[];
+  message: string;
+}
+
+export interface Esp32StatusResponse extends Partial<Esp32DeviceInfo> {
+  connected: boolean;
+  url: string;
+  error?: string;
 }
 
 export interface ModelInfo {
@@ -38,7 +86,7 @@ export interface HistoryItem {
   id: string;
   timestamp: string;
   fileName: string;
-  mode: 'image' | 'camera' | 'text';
+  mode: 'image' | 'camera' | 'esp32' | 'text';
   imageUrl?: string;
   result: PredictionResponse;
 }
