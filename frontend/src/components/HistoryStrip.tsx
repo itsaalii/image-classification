@@ -85,9 +85,6 @@ export const HistoryStrip: React.FC<HistoryStripProps> = ({
                         ? 'ESP32-CAM'
                         : 'Teks'}
                     </span>
-                    <span className="text-[11px] font-bold text-emerald-700">
-                      {item.result.confidence.toFixed(1)}%
-                    </span>
                   </div>
                   <p className="text-xs font-semibold text-emerald-950 truncate mt-0.5">
                     {item.fileName}

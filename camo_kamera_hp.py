@@ -40,7 +40,7 @@ import soundfile as sf
 import sounddevice as sd
 from datetime import datetime
 
-from feature_extractor import extract_43_features
+from feature_extractor import center_crop_square_resize, extract_43_features
 
 # Path default file audio notifikasi
 DEFAULT_AUDIO_FILENAME = 'ElevenLabs_2026-11-30T16_04_28_Mona - Storyteller_pvc_s50_sim75_v4.mp3'
@@ -78,6 +78,103 @@ def extract_features_for_camo(img_bgr, fitur_cols=None, kmeans_bovw=None):
 # Alias kompatibilitas
 extract_24_features = extract_features_for_camo
 extract_48_features = extract_features_for_camo
+
+# ==============================================================================
+# 2B. DETEKTOR PERUBAHAN CITRA & SETTLE DELAY (HEMAT CPU SAAT STATIS)
+# ==============================================================================
+def extract_roi_signature_64(img_bgr: np.ndarray) -> np.ndarray:
+    """Ekstrak signature 64x64 grayscale halus dari area ROI 1:1 tengah frame."""
+    roi_64 = center_crop_square_resize(img_bgr, size=64)
+    gray = cv2.cvtColor(roi_64, cv2.COLOR_BGR2GRAY)
+    return cv2.GaussianBlur(gray, (5, 5), 0)
+
+
+class MotionSettleGate:
+    """
+    Gerbang deteksi perubahan citra berbasis pola:
+    Initial -> Idle <-> Moving -> Settling -> 1x Inference -> Idle.
+    """
+
+    def __init__(
+        self,
+        pixel_diff_threshold: int = 18,
+        changed_ratio_threshold: float = 0.025,
+        settle_sec: float = 0.6,
+        heartbeat_sec: float = 45.0,
+    ):
+        self.pixel_diff_threshold = int(pixel_diff_threshold)
+        self.changed_ratio_threshold = float(changed_ratio_threshold)
+        self.settle_sec = float(settle_sec)
+        self.heartbeat_sec = float(heartbeat_sec)
+        self.reference_sig: np.ndarray | None = None
+        self.prev_sig: np.ndarray | None = None
+        self.stable_since: float | None = None
+        self.last_predicted_at: float = 0.0
+        self.state: str = "initial"
+
+    def reset(self) -> None:
+        self.reference_sig = None
+        self.prev_sig = None
+        self.stable_since = None
+        self.last_predicted_at = 0.0
+        self.state = "initial"
+
+    def mark_predicted(self, signature: np.ndarray | None, now: float | None = None) -> None:
+        if now is None:
+            now = time.time()
+        if signature is not None:
+            self.reference_sig = signature
+            self.prev_sig = signature
+        self.stable_since = None
+        self.last_predicted_at = now
+        self.state = "idle"
+
+    def _changed_ratio(self, sig_a: np.ndarray, sig_b: np.ndarray) -> float:
+        diff = cv2.absdiff(sig_a, sig_b)
+        return float(np.mean(diff > self.pixel_diff_threshold))
+
+    def evaluate(self, frame_bgr: np.ndarray, now: float | None = None):
+        if now is None:
+            now = time.time()
+        sig = extract_roi_signature_64(frame_bgr)
+
+        if self.reference_sig is None:
+            self.prev_sig = sig
+            self.state = "initial"
+            return True, "initial", 1.0, sig
+
+        change_from_ref = self._changed_ratio(sig, self.reference_sig)
+        change_from_prev = (
+            self._changed_ratio(sig, self.prev_sig)
+            if self.prev_sig is not None
+            else change_from_ref
+        )
+        self.prev_sig = sig
+
+        if change_from_prev > self.changed_ratio_threshold:
+            self.stable_since = None
+            self.state = "moving"
+            return False, "moving", change_from_ref, sig
+
+        if change_from_ref > self.changed_ratio_threshold:
+            if self.stable_since is None:
+                self.stable_since = now
+            self.state = "settling"
+            settled = (now - self.stable_since) >= self.settle_sec
+            return settled, "settling", change_from_ref, sig
+
+        self.stable_since = None
+        self.state = "idle"
+
+        if (
+            self.heartbeat_sec > 0
+            and self.last_predicted_at > 0
+            and (now - self.last_predicted_at) >= self.heartbeat_sec
+        ):
+            return True, "idle", change_from_ref, sig
+
+        return False, "idle", change_from_ref, sig
+
 
 # ==============================================================================
 # 3. DETEKSI KAMERA SISTEM
@@ -176,7 +273,7 @@ class AudioAlarmNotifier:
 # ==============================================================================
 # 5. APLIKASI UTAMA LIVE TRACKING, AUDIO ALARM & SNAPSHOT
 # ==============================================================================
-def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=None):
+def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=None, use_motion_gate=True):
     os.makedirs('tangkapan_kamera', exist_ok=True)
     bundle = load_extratrees_bundle()
     
@@ -245,44 +342,15 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
     live_raw_prob_rapi = 0.5
     live_smooth_prob_rapi = 0.5
     live_latency = 0.0
-    alpha_smoothing = 0.35 # Bobot Exponential Moving Average (Peredam Noise Sensor)
-    
-    def live_predictor_worker():
-        nonlocal has_first_prediction, live_raw_prob_rapi, live_smooth_prob_rapi, live_latency
-        while is_running:
-            frame_to_process = None
-            with lock:
-                if latest_frame is not None:
-                    frame_to_process = latest_frame.copy()
-                    
-            if frame_to_process is not None:
-                t0 = time.time()
-                try:
-                    # Ekstraksi 43 Fitur Domain-Invariant pada ROI 1:1 Tengah Frame
-                    x_vec, _ = extract_43_features(frame_to_process, fitur_cols)
-                    x_scaled = scaler.transform(x_vec)
-                    raw_prob = float(model.predict_proba(x_scaled)[0, 1])
-                    dur = time.time() - t0
-                    
-                    with lock:
-                        live_raw_prob_rapi = raw_prob
-                        if not has_first_prediction:
-                            # Mulai EMA langsung dari prediksi nyata frame pertama (tanpa bias awal 0.5)
-                            live_smooth_prob_rapi = raw_prob
-                            has_first_prediction = True
-                        else:
-                            live_smooth_prob_rapi = (alpha_smoothing * raw_prob) + ((1.0 - alpha_smoothing) * live_smooth_prob_rapi)
-                        live_latency = dur
-                except Exception as e:
-                    if not hasattr(live_predictor_worker, '_has_printed_err'):
-                        print(f"[!] Warning di live predictor: {e}")
-                        live_predictor_worker._has_printed_err = True
-                    
-            time.sleep(0.08) # Interval komputasi kontinu (~10 prediksi per detik)
+    live_scan_state = "initial" if use_motion_gate else "live"
+    alpha_smoothing = 0.35 # Bobot Exponential Moving Average (untuk mode kontinu --no-motion-gate)
+    motion_gate = MotionSettleGate(
+        pixel_diff_threshold=18,
+        changed_ratio_threshold=0.025,
+        settle_sec=0.6,
+        heartbeat_sec=45.0,
+    )
 
-    pred_thread = threading.Thread(target=live_predictor_worker, daemon=True)
-    pred_thread.start()
-    
     # Variabel Snapshot [SPACE] & Tampilan Bersih [C]
     is_frozen = False
     is_clean_view = False
@@ -290,6 +358,58 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
     frozen_header = ""
     frozen_detail = ""
     frozen_color = (0, 200, 0)
+    
+    def live_predictor_worker():
+        nonlocal has_first_prediction, live_raw_prob_rapi, live_smooth_prob_rapi, live_latency, live_scan_state
+        while is_running:
+            frame_to_process = None
+            frozen_now = False
+            with lock:
+                frozen_now = is_frozen
+                if not frozen_now and latest_frame is not None:
+                    frame_to_process = latest_frame.copy()
+                    
+            if frame_to_process is not None:
+                sig = None
+                should_predict = True
+                if use_motion_gate:
+                    with lock:
+                        should_predict, scan_state, _, sig = motion_gate.evaluate(frame_to_process, time.time())
+                        live_scan_state = scan_state
+
+                if should_predict:
+                    if use_motion_gate:
+                        with lock:
+                            live_scan_state = "analyzing"
+                    t0 = time.time()
+                    try:
+                        # Ekstraksi 43 Fitur Domain-Invariant pada ROI 1:1 Tengah Frame
+                        x_vec, _ = extract_43_features(frame_to_process, fitur_cols)
+                        x_scaled = scaler.transform(x_vec)
+                        raw_prob = float(model.predict_proba(x_scaled)[0, 1])
+                        dur = time.time() - t0
+                        
+                        with lock:
+                            live_raw_prob_rapi = raw_prob
+                            if use_motion_gate or not has_first_prediction:
+                                # Pada mode motion-gate, hasil tiap perubahan stabil dipakai langsung agar tidak tertahan EMA frame lama
+                                live_smooth_prob_rapi = raw_prob
+                                has_first_prediction = True
+                            else:
+                                live_smooth_prob_rapi = (alpha_smoothing * raw_prob) + ((1.0 - alpha_smoothing) * live_smooth_prob_rapi)
+                            live_latency = dur
+                            if use_motion_gate:
+                                motion_gate.mark_predicted(sig, time.time())
+                                live_scan_state = "idle"
+                    except Exception as e:
+                        if not hasattr(live_predictor_worker, '_has_printed_err'):
+                            print(f"[!] Warning di live predictor: {e}")
+                            live_predictor_worker._has_printed_err = True
+                    
+            time.sleep(0.10 if use_motion_gate else 0.08)
+
+    pred_thread = threading.Thread(target=live_predictor_worker, daemon=True)
+    pred_thread.start()
     
     print("\n" + "=" * 78)
     print(" 👟 SISTEM DETEKSI PENATAAN SEPATU LIVE AKTIF:")
@@ -317,6 +437,7 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
             curr_smooth_prob = live_smooth_prob_rapi
             curr_raw_prob = live_raw_prob_rapi
             curr_latency = live_latency
+            curr_scan_state = live_scan_state
 
         # Evaluasi Status Klasifikasi (mulai setelah frame pertama diprediksi)
         curr_is_rapi = True if not curr_ready else (curr_smooth_prob >= optimal_th)
@@ -369,9 +490,16 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
             cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW)
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            with lock:
+                motion_gate.reset()
+                live_scan_state = "initial" if use_motion_gate else "live"
             continue
         elif key == 32: # SPACE -> Toggle Freeze / Snapshot
-            is_frozen = not is_frozen
+            with lock:
+                is_frozen = not is_frozen
+                if not is_frozen and use_motion_gate:
+                    motion_gate.reset()
+                    live_scan_state = "initial"
             if is_frozen:
                 frozen_frame = frame.copy()
                 snap_is_rapi = curr_smooth_prob >= optimal_th
@@ -447,8 +575,17 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
                 live_color = (0, 220, 0) if live_is_rapi else (0, 0, 240)
                 live_label = "PENATAAN RAPI" if live_is_rapi else "PENATAAN BERANTAKAN"
                 
+                scan_state_map = {
+                    "initial": "INIT",
+                    "idle": "IDLE (Hemat CPU)",
+                    "moving": "GERAKAN",
+                    "settling": "TUNGGU STABIL",
+                    "analyzing": "ANALISIS AI",
+                    "live": "KONTINU",
+                }
+                scan_tag = scan_state_map.get(curr_scan_state, curr_scan_state.upper())
                 header_text = f"LIVE: {live_label} ({live_conf:.1f}%)"
-                sub_text = f"Peluang Rapi: {curr_smooth_prob:.1%} | Peluang Berantakan: {(1-curr_smooth_prob):.1%} | Ambang: {optimal_th:.2f} | Latensi: {curr_latency:.2f}s"
+                sub_text = f"Rapi: {curr_smooth_prob:.1%} | Berantakan: {(1-curr_smooth_prob):.1%} | Th: {optimal_th:.2f} | Lat: {curr_latency:.2f}s | {scan_tag}"
                 
                 # Baris 1: Status Utama & Titik Deteksi
                 cv2.circle(display_frame, (35, 38), 10, live_color, -1)
@@ -536,10 +673,16 @@ if __name__ == '__main__':
     parser.add_argument('-c', '--cam-idx', type=int, default=None, help="Index nomor kamera (misal 0, 1, 2)")
     parser.add_argument('-d', '--durasi-alarm', type=float, default=5.0, help="Rentang waktu deteksi tidak rapi sebelum alarm berbunyi (default: 5.0 detik)")
     parser.add_argument('-a', '--audio', type=str, default=None, help="Path ke file audio notifikasi mp3 kustom")
+    parser.add_argument('--no-motion-gate', action='store_true', help="Nonaktifkan filter perubahan citra (prediksi kontinu tiap frame)")
     
     args, unknown = parser.parse_known_args()
     
     cam_index = args.cam_idx if args.cam_idx is not None else args.kamera
     durasi_alarm = args.durasi if args.durasi is not None else args.durasi_alarm
     
-    run_camo_app(default_cam_idx=cam_index, initial_alarm_duration=durasi_alarm, audio_path=args.audio)
+    run_camo_app(
+        default_cam_idx=cam_index,
+        initial_alarm_duration=durasi_alarm,
+        audio_path=args.audio,
+        use_motion_gate=not args.no_motion_gate,
+    )

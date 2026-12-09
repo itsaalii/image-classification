@@ -24,6 +24,10 @@ import {
   classifyImage,
   setEsp32Led,
 } from '../services/api';
+import {
+  MotionSettleTracker,
+  type MotionScanState,
+} from '../utils/motionDetector';
 import type {
   Esp32DeviceInfo,
   Esp32StatusResponse,
@@ -71,21 +75,22 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
   const [isAutoScan, setIsAutoScan] = useState<boolean>(false);
   const [streamFps, setStreamFps] = useState<number>(0);
   const [hasLiveFrame, setHasLiveFrame] = useState<boolean>(false);
+  const [scanMotionState, setScanMotionState] = useState<MotionScanState | 'analyzing'>('initial');
 
   const [discoveredDevices, setDiscoveredDevices] = useState<Esp32DeviceInfo[]>([]);
   const [statusInfo, setStatusInfo] = useState<Esp32StatusResponse | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [lastCaptureAt, setLastCaptureAt] = useState<string | null>(null);
 
-  // Probabilitas & status deteksi live
+  // Status deteksi live
   const [liveStatus, setLiveStatus] = useState<'rapi' | 'berantakan' | null>(null);
-  const [probRapi, setProbRapi] = useState<number>(0.5);
-  const [probBerantakan, setProbBerantakan] = useState<number>(0.5);
-  const [threshold, setThreshold] = useState<number>(0.48);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const motionCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const objectPreviewUrlRef = useRef<string | null>(null);
   const isStreamingRef = useRef<boolean>(false);
+  const isAutoScanRef = useRef<boolean>(false);
+  const scanMotionStateRef = useRef<MotionScanState | 'analyzing'>('initial');
   const streamPausedRef = useRef<boolean>(false);
   const streamAbortRef = useRef<AbortController | null>(null);
   const inFlightFrameRef = useRef<Promise<void> | null>(null);
@@ -93,6 +98,17 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
   const esp32UrlRef = useRef<string>(esp32Url);
   const autoScanBusyRef = useRef<boolean>(false);
   const lastAutoLedStateRef = useRef<'on' | 'off' | null>(null);
+  const motionTrackerRef = useRef<MotionSettleTracker>(
+    new MotionSettleTracker({ settleMs: 600, heartbeatMs: 45000 })
+  );
+
+  useEffect(() => {
+    isAutoScanRef.current = isAutoScan;
+  }, [isAutoScan]);
+
+  useEffect(() => {
+    scanMotionStateRef.current = scanMotionState;
+  }, [scanMotionState]);
 
   useEffect(() => {
     esp32UrlRef.current = esp32Url;
@@ -103,13 +119,8 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
     }
   }, [esp32Url]);
 
-  // Sinkronkan bar probabilitas jika ada hasil terbaru dari Snapshot
-  const syncProbabilitiesFromResult = useCallback((res: PredictionResponse) => {
-    setProbRapi(res.prob_rapi);
-    setProbBerantakan(res.prob_berantakan);
-    if (res.threshold) {
-      setThreshold(res.threshold);
-    }
+  // Sinkronkan status deteksi jika ada hasil terbaru dari Snapshot
+  const syncStatusFromResult = useCallback((res: PredictionResponse) => {
     setLiveStatus(res.is_rapi ? 'rapi' : 'berantakan');
   }, []);
 
@@ -177,6 +188,8 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
       setIsStreaming(false);
       setIsAutoScan(false);
       setStreamFps(0);
+      setScanMotionState('initial');
+      motionTrackerRef.current.reset();
 
       if (preserveLastFrame && latestFrameBlobRef.current) {
         setObjectPreview(latestFrameBlobRef.current);
@@ -291,30 +304,46 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
         inFlightFrameRef.current = null;
 
         if (!isStreamingRef.current) break;
-        // Jeda singkat agar WebServer single-thread ESP32 tetap responsif
-        await new Promise((r) => window.setTimeout(r, 35));
+        // Saat Auto-Scan dalam kondisi diam (idle), perlambat polling /capture agar ESP32 hemat daya & Wi-Fi
+        const pollDelayMs =
+          isAutoScanRef.current && scanMotionStateRef.current === 'idle' ? 450 : 35;
+        await new Promise((r) => window.setTimeout(r, pollDelayMs));
       }
     };
 
     void runLoop();
   }, [drawBlobToCanvas, showToast, stopRealtimeStream]);
 
-  // Auto-Scan Realtime: klasifikasikan frame terbaru secara berkala & sinkronkan LED
+  // Auto-Scan Realtime berbasis Deteksi Perubahan Citra + Settle Delay
   useEffect(() => {
-    if (!isStreaming || !isAutoScan) return;
+    if (!isStreaming || !isAutoScan) {
+      autoScanBusyRef.current = false;
+      motionTrackerRef.current.reset();
+      return;
+    }
 
     const intervalId = window.setInterval(async () => {
       if (autoScanBusyRef.current || isLoading || streamPausedRef.current) return;
       const blob = latestFrameBlobRef.current;
-      if (!blob) return;
+      const liveCanvas = canvasRef.current;
+      const scratch = motionCanvasRef.current;
+      if (!blob || !liveCanvas || !scratch) return;
+
+      const evalRes = motionTrackerRef.current.evaluate(liveCanvas, scratch, Date.now());
+      setScanMotionState(evalRes.state);
+
+      if (!evalRes.shouldPredict) return;
 
       autoScanBusyRef.current = true;
+      setScanMotionState('analyzing');
       try {
         const file = new File([blob], `esp32_live_${Date.now()}.jpg`, {
           type: blob.type || 'image/jpeg',
         });
         const res = await classifyImage(file);
-        syncProbabilitiesFromResult(res);
+        syncStatusFromResult(res);
+        motionTrackerRef.current.markPredicted(evalRes.signature, Date.now());
+        setScanMotionState('idle');
 
         if (autoLedSync) {
           const desiredLed: 'on' | 'off' = res.is_rapi ? 'off' : 'on';
@@ -341,12 +370,12 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
       } finally {
         autoScanBusyRef.current = false;
       }
-    }, 1800);
+    }, 350);
 
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [isStreaming, isAutoScan, isLoading, autoLedSync, pauseStreamAndWait, syncProbabilitiesFromResult]);
+  }, [isStreaming, isAutoScan, isLoading, autoLedSync, pauseStreamAndWait, syncStatusFromResult]);
 
   const handleDiscover = async () => {
     setIsDiscovering(true);
@@ -504,7 +533,7 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
     const resume = await pauseStreamAndWait();
     try {
       const res = await captureAndPredictEsp32(targetUrl, autoLedSync);
-      syncProbabilitiesFromResult(res);
+      syncStatusFromResult(res);
 
       if (res.esp32_url) {
         setEsp32Url(res.esp32_url);
@@ -549,6 +578,7 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
       }
 
       onPredictionResult(res, res.esp32_url || targetUrl);
+      motionTrackerRef.current.reset();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal mengambil dan memprediksi foto ESP32';
       showToast(msg, 'error');
@@ -562,6 +592,7 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
 
   return (
     <section className="bg-white/80 backdrop-blur-xl border border-emerald-200/70 rounded-2xl shadow-emerald-soft p-5 sm:p-6 flex flex-col justify-between gap-4 h-full min-h-[460px]">
+      <canvas ref={motionCanvasRef} className="hidden" />
       <div className="flex flex-col gap-4">
         {/* Header Panel */}
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -578,9 +609,27 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
           <div className="flex items-center gap-2">
             {isStreaming ? (
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-900 border border-emerald-300">
-                <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    isAutoScan && scanMotionState === 'moving'
+                      ? 'bg-amber-500 animate-pulse'
+                      : isAutoScan && scanMotionState === 'settling'
+                      ? 'bg-sky-500 animate-pulse'
+                      : isAutoScan && scanMotionState === 'idle'
+                      ? 'bg-emerald-600'
+                      : 'bg-red-500 animate-pulse'
+                  }`}
+                />
                 {isAutoScan
-                  ? `Auto-Scan${streamFps > 0 ? ` • ${streamFps} FPS` : ''}`
+                  ? scanMotionState === 'analyzing'
+                    ? 'Auto-Scan • Memindai AI...'
+                    : scanMotionState === 'moving'
+                    ? 'Auto-Scan • Gerakan Terdeteksi'
+                    : scanMotionState === 'settling'
+                    ? 'Auto-Scan • Menunggu Stabil...'
+                    : scanMotionState === 'idle'
+                    ? `Hemat Daya (Diam)${streamFps > 0 ? ` • ${streamFps} FPS` : ''}`
+                    : `Auto-Scan${streamFps > 0 ? ` • ${streamFps} FPS` : ''}`
                   : `LIVE${streamFps > 0 ? ` • ${streamFps} FPS` : ' • Menghubungkan...'}`}
               </span>
             ) : (
@@ -780,46 +829,26 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
           )}
         </div>
 
-        {/* Bar Status & Probabilitas Deteksi Live (muncul saat ada hasil / auto-scan) */}
+        {/* Status Deteksi Live (muncul saat ada hasil / auto-scan) */}
         {(liveStatus || isAutoScan) && (
-          <div className="p-3.5 rounded-xl bg-gradient-to-br from-emerald-50/80 via-white to-teal-50/50 border border-emerald-200/90 flex flex-col gap-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2">
-                <span className="font-bold text-emerald-950">Status Penataan:</span>
-                {liveStatus === 'rapi' ? (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>RAPI</span>
-                  </span>
-                ) : liveStatus === 'berantakan' ? (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-bold bg-rose-100 text-rose-800 border border-rose-300">
-                    <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
-                    <span>BERANTAKAN</span>
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-medium bg-slate-100 text-slate-700 border border-slate-200">
-                    <span>Memindai...</span>
-                  </span>
-                )}
-              </div>
-
-              <div className="flex items-center gap-3 text-[11px] font-bold">
-                <span className="text-emerald-800">Rapi: {(probRapi * 100).toFixed(1)}%</span>
-                <span className="text-rose-700">Berantakan: {(probBerantakan * 100).toFixed(1)}%</span>
-              </div>
-            </div>
-
-            <div className="relative w-full h-2.5 rounded-full bg-rose-100 overflow-hidden border border-emerald-200 flex">
-              <div
-                className="h-full bg-gradient-to-r from-emerald-600 to-teal-500 transition-all duration-300"
-                style={{ width: `${Math.min(100, Math.max(0, probRapi * 100))}%` }}
-              />
-              <div className="h-full bg-gradient-to-r from-rose-500 to-red-600 flex-1" />
-              <div
-                className="absolute top-0 bottom-0 w-0.5 bg-white shadow z-10"
-                style={{ left: `${threshold * 100}%` }}
-                title={`Ambang Batas: ${(threshold * 100).toFixed(0)}%`}
-              />
+          <div className="p-3.5 rounded-xl bg-gradient-to-br from-emerald-50/80 via-white to-teal-50/50 border border-emerald-200/90 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-emerald-950">Status Penataan:</span>
+              {liveStatus === 'rapi' ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>RAPI</span>
+                </span>
+              ) : liveStatus === 'berantakan' ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-bold bg-rose-100 text-rose-800 border border-rose-300">
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
+                  <span>BERANTAKAN</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-medium bg-slate-100 text-slate-700 border border-slate-200">
+                  <span>Memindai...</span>
+                </span>
+              )}
             </div>
           </div>
         )}
@@ -849,7 +878,15 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
           <button
             type="button"
             disabled={!isStreaming}
-            onClick={() => setIsAutoScan((prev) => !prev)}
+            onClick={() =>
+              setIsAutoScan((prev) => {
+                const next = !prev;
+                if (!next) {
+                  setScanMotionState('initial');
+                }
+                return next;
+              })
+            }
             className={`py-2 px-3 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-1.5 border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
               isAutoScan
                 ? 'bg-amber-500 hover:bg-amber-600 text-white border-amber-600 shadow-sm'

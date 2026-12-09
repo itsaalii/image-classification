@@ -14,7 +14,12 @@ import {
   CheckCircle2,
   Music,
 } from 'lucide-react';
-import { launchCamoApp } from '../services/api';
+import { classifyImage, launchCamoApp } from '../services/api';
+import {
+  MotionSettleTracker,
+  extractCenterGrayscale64,
+  type MotionScanState,
+} from '../utils/motionDetector';
 import {
   playAlertAudio,
   stopAlertAudio,
@@ -47,28 +52,24 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
   const [isAlarmPlaying, setIsAlarmPlaying] = useState<boolean>(false);
   const [lastScanStatus, setLastScanStatus] = useState<'rapi' | 'berantakan' | null>(null);
   const [lastScanTime, setLastScanTime] = useState<string | null>(null);
-
-  // Nilai Probabilitas Deteksi Live
-  const [probRapi, setProbRapi] = useState<number>(0.5);
-  const [probBerantakan, setProbBerantakan] = useState<number>(0.5);
-  const [threshold, setThreshold] = useState<number>(0.48);
+  const [scanMotionState, setScanMotionState] = useState<MotionScanState | 'analyzing'>('initial');
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const motionCanvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const autoScanTimerRef = useRef<number | null>(null);
+  const autoScanBusyRef = useRef<boolean>(false);
+  const motionTrackerRef = useRef<MotionSettleTracker>(
+    new MotionSettleTracker({ settleMs: 600, heartbeatMs: 45000 })
+  );
   const unorganizedStartRef = useRef<number | null>(null);
   const hasTriggeredAlarmRef = useRef<boolean>(false);
   const alarmStartedAtRef = useRef<number>(0);
 
-  // Sinkronisasi status & bar probabilitas saat ada hasil baru dari Jepret (Snapshot)
+  // Sinkronisasi status deteksi saat ada hasil baru dari Jepret (Snapshot)
   useEffect(() => {
     if (latestResult) {
-      setProbRapi(latestResult.prob_rapi);
-      setProbBerantakan(latestResult.prob_berantakan);
-      if (latestResult.threshold) {
-        setThreshold(latestResult.threshold);
-      }
       setLastScanStatus(latestResult.is_rapi ? 'rapi' : 'berantakan');
       setLastScanTime(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
       if (latestResult.is_rapi) {
@@ -117,6 +118,9 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
       autoScanTimerRef.current = null;
     }
     setIsAutoScan(false);
+    setScanMotionState('initial');
+    autoScanBusyRef.current = false;
+    motionTrackerRef.current.reset();
     setTidakRapiDuration(0);
     unorganizedStartRef.current = null;
     hasTriggeredAlarmRef.current = false;
@@ -136,15 +140,16 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
   }, [showToast]);
 
   // Menyalakan stream kamera
-  const startCamera = async () => {
+  const startCamera = async (overrideDeviceId?: string) => {
     try {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
       }
 
+      const targetDeviceId = overrideDeviceId ?? selectedDeviceId;
       const constraints: MediaStreamConstraints = {
-        video: selectedDeviceId
-          ? { deviceId: { exact: selectedDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+        video: targetDeviceId
+          ? { deviceId: { exact: targetDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
           : { width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false,
       };
@@ -154,10 +159,12 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
-        videoRef.current.play();
+        await videoRef.current.play().catch(() => {});
       }
 
       setIsCameraActive(true);
+      motionTrackerRef.current.reset();
+      setScanMotionState('initial');
       await fetchDevices();
       showToast('Kamera live berhasil diaktifkan!', 'success');
     } catch (err) {
@@ -213,6 +220,13 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
       showToast('Gagal menangkap frame kamera. Pastikan video aktif.', 'error');
       return;
     }
+    if (videoRef.current && motionCanvasRef.current) {
+      const sig = extractCenterGrayscale64(videoRef.current, motionCanvasRef.current);
+      if (sig) {
+        motionTrackerRef.current.markPredicted(sig);
+        setScanMotionState('idle');
+      }
+    }
     await onCaptureFrame(file);
   };
 
@@ -243,64 +257,72 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
     }
   };
 
-  // Auto-Scan Loop
+  // Auto-Scan Loop berbasis Deteksi Perubahan Citra + Settle Delay
   useEffect(() => {
     if (!isAutoScan || !isCameraActive) {
       if (autoScanTimerRef.current) {
         window.clearInterval(autoScanTimerRef.current);
         autoScanTimerRef.current = null;
       }
+      autoScanBusyRef.current = false;
+      motionTrackerRef.current.reset();
       return;
     }
 
     const intervalId = window.setInterval(async () => {
-      if (isLoading) return;
+      if (isLoading || autoScanBusyRef.current) return;
+      const video = videoRef.current;
+      const scratch = motionCanvasRef.current;
+      if (!video || !scratch) return;
+
+      const evalRes = motionTrackerRef.current.evaluate(video, scratch, Date.now());
+      setScanMotionState(evalRes.state);
+
+      if (!evalRes.shouldPredict) return;
+
       const file = captureFrameToFile();
       if (!file) return;
 
+      autoScanBusyRef.current = true;
+      setScanMotionState('analyzing');
       try {
-        const formData = new FormData();
-        formData.append('file', file);
-        const res = await fetch('/predict', {
-          method: 'POST',
-          body: formData,
-        });
+        const data = await classifyImage(file);
+        const isRapi = data.is_rapi;
 
-        if (res.ok) {
-          const data = await res.json();
-          const isRapi = data.is_rapi;
-          const pRapi = data.prob_rapi ?? (isRapi ? 0.9 : 0.1);
-          const pBerantakan = data.prob_berantakan ?? (1.0 - pRapi);
+        // Update status deteksi secara real-time
+        setLastScanStatus(isRapi ? 'rapi' : 'berantakan');
+        setLastScanTime(
+          new Date().toLocaleTimeString('id-ID', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          })
+        );
 
-          // Update bar deteksi secara real-time
-          setProbRapi(pRapi);
-          setProbBerantakan(pBerantakan);
-          if (data.threshold) {
-            setThreshold(data.threshold);
+        motionTrackerRef.current.markPredicted(evalRes.signature, Date.now());
+        setScanMotionState('idle');
+
+        const now = Date.now();
+        if (!isRapi) {
+          // Kondisi Tidak Rapi: mulai timer bila belum berjalan & audio tidak sedang aktif
+          if (!unorganizedStartRef.current && !hasTriggeredAlarmRef.current && !isAlertAudioPlaying()) {
+            unorganizedStartRef.current = now;
           }
-          setLastScanStatus(isRapi ? 'rapi' : 'berantakan');
-          setLastScanTime(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-
-          const now = Date.now();
-          if (!isRapi) {
-            // Kondisi Tidak Rapi: mulai timer bila belum berjalan & audio tidak sedang aktif
-            if (!unorganizedStartRef.current && !hasTriggeredAlarmRef.current && !isAlertAudioPlaying()) {
-              unorganizedStartRef.current = now;
-            }
-          } else {
-            // Kondisi Kembali Rapi: Reset waktu dan hentikan alarm seketika
-            unorganizedStartRef.current = null;
-            hasTriggeredAlarmRef.current = false;
-            alarmStartedAtRef.current = 0;
-            setTidakRapiDuration(0);
-            setIsAlarmPlaying(false);
-            stopAlertAudio();
-          }
+        } else {
+          // Kondisi Kembali Rapi: Reset waktu dan hentikan alarm seketika
+          unorganizedStartRef.current = null;
+          hasTriggeredAlarmRef.current = false;
+          alarmStartedAtRef.current = 0;
+          setTidakRapiDuration(0);
+          setIsAlarmPlaying(false);
+          stopAlertAudio();
         }
       } catch {
         // Abaikan kesalahan koneksi sementara pada auto-scan
+      } finally {
+        autoScanBusyRef.current = false;
       }
-    }, 1800);
+    }, 350);
 
     autoScanTimerRef.current = intervalId;
     return () => {
@@ -388,8 +410,9 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
 
   return (
     <section className="bg-white/80 backdrop-blur-xl border border-emerald-200/70 rounded-2xl shadow-emerald-soft p-5 sm:p-6 flex flex-col justify-between gap-5 h-full min-h-[460px]">
-      {/* Hidden canvas for snapshotting */}
+      {/* Hidden canvases for snapshotting & lightweight 64x64 motion detection */}
       <canvas ref={canvasRef} className="hidden" />
+      <canvas ref={motionCanvasRef} className="hidden" />
 
       <div className="flex flex-col gap-4">
         {/* Header Section */}
@@ -400,14 +423,38 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
               <span>Live Kamera Penataan Sepatu</span>
             </h2>
             <p className="text-xs text-emerald-900/65 mt-0.5">
-              Layar kamera 100% jernih — Bar deteksi probabilitas dan kontrol berada di bawah.
+              Layar kamera 100% jernih — Status deteksi dan kontrol berada di bawah.
             </p>
           </div>
 
           <div className="flex items-center gap-2">
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
-              <span className={`w-2 h-2 rounded-full ${isCameraActive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'}`} />
-              {isCameraActive ? (isAutoScan ? 'Auto-Scan Aktif' : 'Video Siaga') : 'Kamera Mati'}
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  !isCameraActive
+                    ? 'bg-slate-400'
+                    : isAutoScan && scanMotionState === 'moving'
+                    ? 'bg-amber-500 animate-pulse'
+                    : isAutoScan && scanMotionState === 'settling'
+                    ? 'bg-sky-500 animate-pulse'
+                    : isAutoScan && scanMotionState === 'idle'
+                    ? 'bg-emerald-500'
+                    : 'bg-emerald-500 animate-pulse'
+                }`}
+              />
+              {!isCameraActive
+                ? 'Kamera Mati'
+                : !isAutoScan
+                ? 'Video Siaga'
+                : scanMotionState === 'analyzing'
+                ? 'Memindai AI...'
+                : scanMotionState === 'moving'
+                ? 'Gerakan Terdeteksi'
+                : scanMotionState === 'settling'
+                ? 'Menunggu Stabil...'
+                : scanMotionState === 'idle'
+                ? 'Hemat CPU (Diam)'
+                : 'Auto-Scan Aktif'}
             </span>
           </div>
         </div>
@@ -416,16 +463,15 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
             VIEWPORT KAMERA UTAMA: 100% CLEAR (BERSIH DARI OVERLAY TEKS / BANNER)
             ========================================================================= */}
         <div className="relative w-full aspect-video sm:h-72 rounded-2xl overflow-hidden bg-white border-2 border-emerald-300/80 shadow-md flex items-center justify-center">
-          {isCameraActive ? (
-            /* Video 100% Bersih & Bebas Halangan */
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              className="w-full h-full object-cover rounded-xl"
-            />
-          ) : (
+          {/* Video selalu ter-mount agar videoRef.current siap saat kamera pertama kali dinyalakan */}
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            className={isCameraActive ? 'w-full h-full object-cover rounded-xl' : 'hidden'}
+          />
+          {!isCameraActive && (
             /* Tampilan Saat Kamera Belum Aktif */
             <div className="flex flex-col items-center justify-center gap-3 p-6 text-center">
               <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-emerald-100 to-teal-100 border border-emerald-200/80 text-emerald-700 flex items-center justify-center text-3xl shadow-sm">
@@ -443,7 +489,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
               <div className="flex flex-wrap items-center justify-center gap-2.5 mt-2">
                 <button
                   type="button"
-                  onClick={startCamera}
+                  onClick={() => void startCamera()}
                   className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 text-white font-semibold text-xs shadow-md shadow-emerald-600/30 transition flex items-center gap-2 cursor-pointer"
                 >
                   <Camera className="w-4 h-4" />
@@ -536,56 +582,6 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
                 </div>
             </div>
 
-            {/* =========================================================================
-                BAR DETEKSI PROBABILITAS (TEPAT DI BAWAH STATUS PENATAAN)
-                ========================================================================= */}
-            <div className="flex flex-col gap-1.5 pt-2.5 border-t border-emerald-200/70">
-              <div className="flex items-center justify-between text-xs">
-                <div className="flex items-center gap-1.5 font-bold">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block shrink-0" />
-                  <span className="text-emerald-950">
-                    Peluang Rapi: {(probRapi * 100).toFixed(1)}%
-                  </span>
-                </div>
-
-                <span className="text-[11px] font-semibold text-emerald-800 bg-white/90 px-2 py-0.5 rounded border border-emerald-200 shadow-2xs">
-                  Batas Ambang: {(threshold * 100).toFixed(0)}%
-                </span>
-
-                <div className="flex items-center gap-1.5 font-bold">
-                  <span className="text-rose-950">
-                    Berantakan: {(probBerantakan * 100).toFixed(1)}%
-                  </span>
-                  <span className="w-2.5 h-2.5 rounded-full bg-rose-500 inline-block shrink-0" />
-                </div>
-              </div>
-
-              {/* Meter Bar Probabilitas Interaktif dengan Garis Ambang Putih */}
-              <div className="relative w-full h-3 rounded-full bg-rose-100 overflow-hidden border border-emerald-200 shadow-inner flex">
-                {/* Porsi Rapi (Hijau) */}
-                <div
-                  className="h-full bg-gradient-to-r from-emerald-600 to-teal-500 transition-all duration-300 rounded-l-full"
-                  style={{ width: `${Math.min(100, Math.max(0, probRapi * 100))}%` }}
-                />
-                {/* Porsi Berantakan (Merah) */}
-                <div
-                  className="h-full bg-gradient-to-r from-rose-500 to-red-600 transition-all duration-300 rounded-r-full flex-1"
-                />
-                {/* Garis Penanda Ambang Batas (Threshold) */}
-                <div
-                  className="absolute top-0 bottom-0 w-0.5 bg-white shadow-md z-10"
-                  style={{ left: `${threshold * 100}%` }}
-                  title={`Ambang Batas: ${(threshold * 100).toFixed(0)}%`}
-                />
-              </div>
-
-              <div className="flex items-center justify-between text-[10px] text-emerald-900/60 font-medium px-0.5">
-                <span>0% (Berantakan Total)</span>
-                <span>Garis Putih: Ambang Minimal Rapi ({(threshold * 100).toFixed(0)}%)</span>
-                <span>100% (Rapi Sempurna)</span>
-              </div>
-            </div>
-
             {/* Progress Bar Waktu Deteksi / Hitung Mundur Alarm (SELALU TAMPIL MESKIPUN RAPI) */}
             <div
               className={`w-full flex flex-col gap-1 pt-2 border-t ${
@@ -656,9 +652,10 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
               <select
                 value={selectedDeviceId}
                 onChange={(e) => {
-                  setSelectedDeviceId(e.target.value);
+                  const nextId = e.target.value;
+                  setSelectedDeviceId(nextId);
                   if (isCameraActive) {
-                    setTimeout(() => startCamera(), 100);
+                    void startCamera(nextId);
                   }
                 }}
                 className="w-full bg-white border border-emerald-200 rounded-lg px-2.5 py-1.5 text-xs text-emerald-950 outline-none focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
@@ -727,7 +724,13 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
             <button
               type="button"
               disabled={!isCameraActive}
-              onClick={() => setIsAutoScan(!isAutoScan)}
+              onClick={() => {
+                const next = !isAutoScan;
+                setIsAutoScan(next);
+                if (!next) {
+                  setScanMotionState('initial');
+                }
+              }}
               className={`py-2 px-3 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-2 border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                 isAutoScan
                   ? 'bg-amber-500 hover:bg-amber-600 text-white border-amber-600 shadow-sm'
@@ -750,7 +753,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={startCamera}
+                onClick={() => void startCamera()}
                 className="py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-600 font-semibold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs"
               >
                 <Camera className="w-3.5 h-3.5" />

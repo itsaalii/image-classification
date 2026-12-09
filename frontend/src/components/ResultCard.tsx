@@ -15,17 +15,11 @@ export const ResultCard: React.FC<ResultCardProps> = ({ result, isLoading, onRes
   const handleCopy = () => {
     if (!result) return;
     const isRapi = result.is_rapi;
-    const pRapi = (result.prob_rapi * 100).toFixed(1);
-    const pBerantakan = (result.prob_berantakan * 100).toFixed(1);
 
     const text = `Hasil Klasifikasi Penataan Sepatu AI
-Status: ${isRapi ? 'Penataan Rapi' : 'Penataan Berantakan'} (${result.confidence.toFixed(1)}%)
+Status: ${isRapi ? 'Penataan Rapi' : 'Penataan Berantakan'}
 Waktu Inferensi: ${result.inference_time_ms || 0} ms
 Model: Regularized Weighted Soft Voting (SVM:2, ET:2, GB:1.5, LR:1)
-Distribusi:
-- Peluang Rapi: ${pRapi}%
-- Peluang Berantakan: ${pBerantakan}%
-Ambang Batas Optimal: ${result.threshold.toFixed(2)}
 Ringkasan: ${result.summary || (isRapi ? 'Susunan sepatu rapi berpasangan sejajar dengan orientasi konsisten.' : 'Sepatu berserakan dengan orientasi acak miring atau tali tidak beraturan.')}`;
 
     navigator.clipboard.writeText(text);
@@ -34,8 +28,6 @@ Ringkasan: ${result.summary || (isRapi ? 'Susunan sepatu rapi berpasangan sejaja
   };
 
   const isRapi = result?.is_rapi ?? true;
-  const pRapi = (result?.prob_rapi ? result.prob_rapi * 100 : 0);
-  const pBerantakan = (result?.prob_berantakan ? result.prob_berantakan * 100 : 0);
   const displayImage = imageUrl || (result?.image_b64 ? (result.image_b64.startsWith('data:') ? result.image_b64 : `data:image/jpeg;base64,${result.image_b64}`) : null);
 
   return (
@@ -137,15 +129,6 @@ Ringkasan: ${result.summary || (isRapi ? 'Susunan sepatu rapi berpasangan sejaja
                     <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-800/70">
                       Status Klasifikasi
                     </span>
-                    <span
-                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold text-white shadow-sm ${
-                        isRapi
-                          ? 'bg-gradient-to-r from-emerald-600 to-teal-600'
-                          : 'bg-gradient-to-r from-rose-600 to-red-600'
-                      }`}
-                    >
-                      {result.confidence >= 80 ? 'Keyakinan Tinggi' : 'Keyakinan Cukup'}
-                    </span>
                   </div>
                   <h3
                     className={`font-display text-2xl sm:text-3xl font-extrabold tracking-tight flex items-center gap-2 ${
@@ -160,20 +143,6 @@ Ringkasan: ${result.summary || (isRapi ? 'Susunan sepatu rapi berpasangan sejaja
                     <span>{isRapi ? 'Penataan Rapi' : 'Penataan Berantakan'}</span>
                   </h3>
                 </div>
-
-                {/* Skor Kepercayaan */}
-                <div className="text-left sm:text-right">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-800/70 block">
-                    Tingkat Keyakinan
-                  </span>
-                  <span
-                    className={`font-display text-2xl sm:text-3xl font-extrabold ${
-                      isRapi ? 'text-emerald-700' : 'text-rose-700'
-                    }`}
-                  >
-                    {result.confidence.toFixed(1)}%
-                  </span>
-                </div>
               </div>
 
               {/* Metadata Inferensi */}
@@ -186,54 +155,6 @@ Ringkasan: ${result.summary || (isRapi ? 'Susunan sepatu rapi berpasangan sejaja
                   <Layers className="w-3.5 h-3.5 text-teal-600" />
                   <span>Weighted Soft Voting (43 Fitur)</span>
                 </span>
-              </div>
-            </div>
-
-            {/* Distribusi Probabilitas */}
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <h4 className="text-xs font-semibold uppercase tracking-wider text-emerald-800/75">
-                  Distribusi Probabilitas Kelas
-                </h4>
-                <span className="text-[11px] text-emerald-800/60 font-medium">
-                  Ambang Batas: <strong>{(result.threshold * 100).toFixed(0)}%</strong>
-                </span>
-              </div>
-
-              <div className="flex flex-col gap-2.5">
-                {/* Bar Rapi */}
-                <div className="flex flex-col gap-1">
-                  <div className="flex justify-between text-xs font-semibold text-emerald-950">
-                    <span className="flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
-                      Penataan Rapi
-                    </span>
-                    <span>{pRapi.toFixed(1)}%</span>
-                  </div>
-                  <div className="w-full h-3 bg-emerald-100 rounded-full overflow-hidden border border-emerald-200/80">
-                    <div
-                      style={{ width: `${pRapi}%` }}
-                      className="h-full bg-gradient-to-r from-emerald-500 to-teal-500 rounded-full transition-all duration-700"
-                    ></div>
-                  </div>
-                </div>
-
-                {/* Bar Berantakan */}
-                <div className="flex flex-col gap-1">
-                  <div className="flex justify-between text-xs font-semibold text-emerald-950">
-                    <span className="flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-full bg-rose-500"></span>
-                      Penataan Berantakan
-                    </span>
-                    <span>{pBerantakan.toFixed(1)}%</span>
-                  </div>
-                  <div className="w-full h-3 bg-rose-100 rounded-full overflow-hidden border border-rose-200/80">
-                    <div
-                      style={{ width: `${pBerantakan}%` }}
-                      className="h-full bg-gradient-to-r from-rose-500 to-red-500 rounded-full transition-all duration-700"
-                    ></div>
-                  </div>
-                </div>
               </div>
             </div>
 
